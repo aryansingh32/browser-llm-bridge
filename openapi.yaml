@@ -1,0 +1,81 @@
+openapi: 3.1.0
+info:
+  title: Browser LLM Bridge
+  version: 0.11.0
+  description: OpenAI-compatible local REST bridge for routing coding-agent model requests through a browser-hosted LLM session.
+servers:
+  - url: http://127.0.0.1:11434
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      summary: Health check, configured browser service, and Chrome CDP status
+      security: []
+      responses:
+        '200':
+          description: Proxy, service, and browser status
+  /v1/models:
+    get:
+      summary: List exposed local model aliases
+      responses:
+        '200':
+          description: OpenAI-compatible model list
+  /v1/responses:
+    post:
+      summary: Create a Responses API response through the configured browser service; tools are read from the request tools array
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OpenAI-compatible Responses object translated from the browser JSON envelope
+        '400':
+          description: Invalid Responses request
+  /v1/responses/compact:
+    post:
+      summary: Compact Responses API context through the configured browser service
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OpenAI-compatible Responses object containing compacted context
+  /v1/chat/completions:
+    post:
+      summary: Create a Chat Completions-compatible response through the configured browser service; tools are read from the request tools array
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Chat Completions-compatible object or fake SSE stream translated from the browser JSON envelope
+  /admin/reset-browser-session:
+    post:
+      summary: Close the active browser-service tab and force a fresh bootstrap on next request
+      responses:
+        '200':
+          description: Reset confirmation
+  /api/tags:
+    get:
+      summary: Minimal Ollama-style model probe
+      responses:
+        '200':
+          description: Ollama-compatible tag list

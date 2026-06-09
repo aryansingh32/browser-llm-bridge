@@ -1,0 +1,26 @@
+{
+  "name": "browser-llm-bridge",
+  "version": "0.12.0",
+  "private": true,
+  "description": "OpenAI-compatible local REST bridge for routing coding-agent model requests through a browser-hosted LLM session.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "npm run start:chrome && npm run start:server",
+    "start:server": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "start:chrome": "node scripts/start-chrome-debug.js",
+    "smoke": "node scripts/smoke-test.js",
+    "check": "node src/check-config.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "morgan": "^1.10.0",
+    "playwright-core": "^1.49.1",
+    "zod": "^3.24.1"
+  }
+}

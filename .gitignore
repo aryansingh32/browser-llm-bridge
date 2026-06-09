@@ -1,0 +1,8 @@
+node_modules/
+npm-debug.log*
+.env.local
+.DS_Store
+
+# Local browser data must never be committed.
+.chrome-profiles/
+chrome-profiles/

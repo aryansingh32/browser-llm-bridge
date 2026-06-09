@@ -1,0 +1,17 @@
+# Copy this into ~/.codex/config.toml or into .codex/config.toml inside a trusted project.
+# This config makes Codex call the local browser-backed bridge as a custom Responses API provider.
+
+model_provider = "browser_llm_bridge"
+model = "browser-llm-bridge"
+model_reasoning_effort = "medium"
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+
+[model_providers.browser_llm_bridge]
+name = "Browser LLM Bridge"
+base_url = "http://127.0.0.1:11434/v1"
+env_key = "CODEX_PROXY_API_KEY"
+wire_api = "responses"
+request_max_retries = 1
+stream_max_retries = 0
+stream_idle_timeout_ms = 600000
