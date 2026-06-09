@@ -1,11 +1,10 @@
-function stripMarkdownFence(text) {
+function stripSingleMarkdownFence(text) {
   const trimmed = String(text ?? '').trim();
-  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  return match ? match[1].trim() : trimmed;
+  const match = trimmed.match(/^```(?:json|javascript|js)?\s*([\s\S]*?)\s*```$/i);
+  return match ? { text: match[1].trim(), usedFence: true } : { text: trimmed, usedFence: false };
 }
 
-function findBalancedJsonObject(text) {
-  const source = stripMarkdownFence(text);
+function findBalancedJsonObject(source) {
   const start = source.indexOf('{');
   if (start < 0) return null;
 
@@ -33,41 +32,96 @@ function findBalancedJsonObject(text) {
       depth += 1;
     } else if (char === '}') {
       depth -= 1;
-      if (depth === 0) return source.slice(start, index + 1);
+      if (depth === 0) {
+        return {
+          json: source.slice(start, index + 1),
+          prefix: source.slice(0, start).trim(),
+          suffix: source.slice(index + 1).trim()
+        };
+      }
     }
   }
 
   return null;
 }
 
+function extractJsonCandidate(text) {
+  const rawTrimmed = String(text ?? '').trim();
+  const fenceResult = stripSingleMarkdownFence(rawTrimmed);
+  const balanced = findBalancedJsonObject(fenceResult.text);
+
+  if (!balanced) {
+    return { rawTrimmed, candidate: null, warnings: [] };
+  }
+
+  const warnings = [];
+  if (fenceResult.usedFence) {
+    warnings.push('Response JSON was wrapped in a Markdown code fence; extracted JSON object.');
+  }
+  if (balanced.prefix || balanced.suffix) {
+    warnings.push('Response contained text outside the JSON object; extracted the first balanced JSON object.');
+  }
+
+  return {
+    rawTrimmed,
+    candidate: balanced.json.trim(),
+    warnings
+  };
+}
+
 export function parseEnvelope(text) {
-  const candidate = findBalancedJsonObject(text);
+  const { rawTrimmed, candidate, warnings } = extractJsonCandidate(text);
   if (!candidate) {
-    return { kind: 'final', content: String(text ?? '').trim(), raw: text, parse_error: 'No JSON object found' };
+    return { kind: 'final', content: rawTrimmed, raw: text, parse_error: 'No JSON object found' };
   }
 
   try {
     const parsed = JSON.parse(candidate);
+    const base = {
+      raw: text,
+      json_extracted: candidate !== rawTrimmed,
+      ...(warnings.length > 0 ? { parse_warnings: warnings } : {})
+    };
+
     if (parsed?.kind === 'tool_calls' && Array.isArray(parsed.tool_calls)) {
       return {
         kind: 'tool_calls',
         tool_calls: parsed.tool_calls.map((call, index) => ({
           id: typeof call.id === 'string' && call.id ? call.id : `call_${Date.now()}_${index}`,
           name: call.name,
-          arguments: call.arguments && typeof call.arguments === 'object' ? call.arguments : {}
+          arguments: call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments) ? call.arguments : {}
         })),
-        raw: text
+        ...base
       };
     }
 
     if (parsed?.kind === 'final') {
-      return { kind: 'final', content: String(parsed.content ?? ''), raw: text };
+      return {
+        kind: 'final',
+        content: String(parsed.content ?? ''),
+        ...base
+      };
     }
 
-    return { kind: 'final', content: String(parsed.content ?? text ?? '').trim(), raw: text, parse_error: 'Unknown JSON envelope kind' };
+    return {
+      kind: 'final',
+      content: String(parsed.content ?? text ?? '').trim(),
+      raw: text,
+      parse_error: 'Unknown JSON envelope kind'
+    };
   } catch (error) {
     return { kind: 'final', content: String(text ?? '').trim(), raw: text, parse_error: error.message };
   }
+}
+
+export function isValidEnvelope(envelope) {
+  if (!envelope || envelope.parse_error) return false;
+  if (envelope.kind === 'final') return typeof envelope.content === 'string';
+  if (envelope.kind === 'tool_calls') {
+    return Array.isArray(envelope.tool_calls)
+      && envelope.tool_calls.every((call) => typeof call?.name === 'string' && call.name.length > 0 && call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments));
+  }
+  return false;
 }
 
 export function envelopeToResponses(body, envelope, browserService) {
@@ -126,7 +180,9 @@ export function envelopeToResponses(body, envelope, browserService) {
     user: body?.user ?? null,
     metadata: {
       backend: browserService.backend,
-      envelope_parse_error: envelope.parse_error ?? null
+      envelope_parse_error: envelope.parse_error ?? null,
+      envelope_parse_warnings: envelope.parse_warnings ?? null,
+      envelope_json_extracted: envelope.json_extracted ?? false
     }
   };
 }

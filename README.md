@@ -65,14 +65,14 @@ Actual tools are extracted dynamically from each incoming REST request:
 
 The proxy serializes those current-request tool definitions into the browser prompt and validates any returned tool calls against the same request-local tool names. If the browser service asks for a tool that was not supplied in the current REST request, the proxy rejects that output instead of forwarding an invented tool call to the harness.
 
-Codex or Pi remains the **agent harness** and source of truth for instructions, workspace context, available tools, tool schemas, sandbox semantics, and tool-call/tool-result history. The proxy is only a browser transport bridge plus JSON-envelope translator.
+Codex or Pi remains the **agent harness** and source of truth for instructions, workspace context, available tools, tool schemas, sandbox semantics, and tool-call/tool-result history. The proxy is only a browser transport bridge plus JSON-envelope translator. Harness-provided `system`/`developer` messages and Responses `instructions` are injected after the fixed JSON-envelope protocol, so the bridge keeps control of parseable output while the harness controls task behavior.
 
 ## Important limitations
 
 This project drives a web UI, not a real model API:
 
 - Web UIs do not expose API-grade structured tool calls.
-- The proxy therefore requires the browser service to return a strict JSON envelope and translates that envelope to OpenAI-compatible objects.
+- The proxy therefore asks the browser service to return a JSON envelope and translates that envelope to OpenAI-compatible objects. If the browser service wraps the JSON in a Markdown fence or adds small prose around it, the adapter extracts the first balanced JSON object and validates that envelope. If no valid envelope can be extracted, the adapter asks the browser service to repair the answer before failing closed.
 - UI selectors can break when the web app changes.
 - `/v1/chat/completions` and `/v1/responses` both support fake SSE streaming by waiting for the browser response and then emitting OpenAI-compatible stream chunks. This satisfies clients that require `stream=true`, but it is not real token-by-token browser streaming.
 - Concurrency is serialized through a mutex because one browser conversation cannot safely process multiple turns at the same time.
@@ -96,8 +96,26 @@ Use it only as a local experiment with your own local browser profile. Logged-in
 - Browser-protocol bootstrap from `system/browser-protocol.md`
 - Auto-discovered service adapter registry with ChatGPT as the first adapter
 - Dynamic request-local tool injection from OpenAI-compatible `tools` fields
+- Dynamic harness instruction injection from Responses `instructions` and Chat Completions `system`/`developer` messages
 - Tool-call validation against the current REST request
+- Strict JSON-envelope validation and repair retry
 - JSON-envelope translation to OpenAI-compatible Responses and Chat Completions objects
+
+## Browser prompt composition order
+
+Each request sent to the browser service is composed in this order:
+
+```text
+1. Fixed Browser LLM Bridge protocol from system/browser-protocol.md
+2. Fixed JSON-envelope format instructions
+3. Harness-provided system/developer instructions
+   - Responses: body.instructions and any system/developer input items
+   - Chat Completions: messages with role=system or role=developer
+4. Request-local tool definitions from body.tools
+5. Full conversation/input payload, including user messages, assistant history, tool calls, and tool results
+```
+
+The JSON protocol stays first because the browser UI has no API-level structured-output channel. The harness instructions are injected immediately after it and remain the task-specific authority unless they conflict with the JSON envelope contract.
 
 ## Requirements
 
@@ -525,6 +543,10 @@ The ChatGPT DOM may have changed, the anonymous prompt may be unavailable, an in
 ### A client expects streaming
 
 `/v1/chat/completions` and `/v1/responses` accept `stream=true` and emit fake SSE after the browser response is complete. This avoids client-side failures in stream-oriented harnesses such as Pi, but it does not provide token-by-token latency.
+
+### Browser service did not return a valid JSON envelope
+
+The adapter validates the browser response before returning it to the REST client. It first attempts to parse a bare JSON envelope. If ChatGPT returns Markdown such as ```json fences, or prose surrounding the envelope, the adapter extracts the first balanced JSON object and validates the extracted envelope. If no valid envelope can be extracted, the adapter sends a correction prompt to the browser service and asks it to repair the answer. After the configured repair attempts are exhausted, the proxy fails closed with `invalid_browser_json_envelope` instead of forwarding malformed output to Codex/Pi.
 
 ### Browser service requested an unknown tool
 

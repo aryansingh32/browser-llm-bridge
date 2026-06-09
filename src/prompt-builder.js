@@ -16,6 +16,81 @@ function normalizeChatInput(body) {
   return Array.isArray(body?.messages) ? body.messages : [];
 }
 
+function contentToText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (typeof part?.text === 'string') return part.text;
+        if (typeof part?.content === 'string') return part.content;
+        return stringify(part);
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (content === undefined || content === null) return '';
+  return stringify(content);
+}
+
+function normalizeInstructionRole(role) {
+  const normalized = String(role ?? '').toLowerCase();
+  return normalized === 'system' || normalized === 'developer' ? normalized : null;
+}
+
+function extractChatHarnessInstructions(messages) {
+  return messages
+    .map((message, index) => {
+      const role = normalizeInstructionRole(message?.role);
+      if (!role) return null;
+      return {
+        index,
+        role,
+        content: contentToText(message.content)
+      };
+    })
+    .filter((entry) => entry && entry.content.trim().length > 0);
+}
+
+function extractResponsesHarnessInstructions(body, input) {
+  const instructions = [];
+
+  if (body?.instructions) {
+    instructions.push({ source: 'instructions', role: 'system', content: String(body.instructions) });
+  }
+
+  if (Array.isArray(input)) {
+    input.forEach((item, index) => {
+      const role = normalizeInstructionRole(item?.role);
+      if (!role) return;
+      const content = contentToText(item.content ?? item.text ?? item.input_text);
+      if (content.trim()) instructions.push({ source: `input[${index}]`, role, content });
+    });
+  }
+
+  return instructions;
+}
+
+function renderHarnessInstructions(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return 'No harness system/developer instructions were supplied for this request.';
+  }
+
+  const rendered = entries.map((entry, index) => {
+    const label = entry.source !== undefined
+      ? `${entry.source} role=${entry.role}`
+      : `message[${entry.index}] role=${entry.role}`;
+    return `## Instruction ${index + 1}: ${label}\n${entry.content}`;
+  }).join('\n\n');
+
+  return [
+    'Harness system/developer instructions supplied for this request:',
+    'Follow these as the task-specific authority unless they conflict with the Browser LLM Bridge JSON envelope protocol above.',
+    '',
+    rendered
+  ].join('\n');
+}
+
 function responseFormatInstructions() {
   return `Return exactly one JSON object and no Markdown fences.
 
@@ -83,19 +158,20 @@ export async function buildResponsesBrowserPrompt(body, browserService) {
   const requestId = crypto.randomUUID();
   const tools = normalizeResponsesTools(body);
   const input = normalizeResponsesInput(body);
+  const harnessInstructions = extractResponsesHarnessInstructions(body, input);
 
   return [
     `Request id: ${requestId}`,
     '',
     browserProtocol,
     '',
+    responseFormatInstructions(),
+    '',
+    renderHarnessInstructions(harnessInstructions),
+    '',
     'You are handling an OpenAI Responses-compatible request from a local coding-agent harness through the configured browser service.',
     '',
-    body?.instructions ? `Instructions supplied by the harness for this request:\n${body.instructions}` : 'No separate instructions field was supplied for this request.',
-    '',
     toolSourceNotice(),
-    '',
-    responseFormatInstructions(),
     '',
     `Configured browser service: ${browserService.displayName} (${browserService.id})`,
     `Model alias requested by client: ${body?.model ?? browserService.localModelId}`,
@@ -113,19 +189,22 @@ export async function buildChatCompletionsBrowserPrompt(body, browserService) {
   const requestId = crypto.randomUUID();
   const tools = normalizeChatTools(body);
   const messages = normalizeChatInput(body);
+  const harnessInstructions = extractChatHarnessInstructions(messages);
 
   return [
     `Request id: ${requestId}`,
     '',
     browserProtocol,
     '',
+    responseFormatInstructions(),
+    '',
+    renderHarnessInstructions(harnessInstructions),
+    '',
     'You are handling an OpenAI Chat Completions-compatible request from a local coding-agent harness through the configured browser service.',
     '',
-    'System/developer/user/tool messages supplied by the harness are included verbatim in the messages payload below. Treat those messages as the task-specific authority for this turn.',
+    'The full messages payload supplied by the harness is included below for conversation state, user requests, assistant history, tool calls, and tool results.',
     '',
     toolSourceNotice(),
-    '',
-    responseFormatInstructions(),
     '',
     `Configured browser service: ${browserService.displayName} (${browserService.id})`,
     `Model alias requested by client: ${body?.model ?? browserService.localModelId}`,

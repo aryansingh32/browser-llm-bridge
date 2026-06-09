@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { config } from '../config.js';
 import { getBrowser, isChromeCdpAvailable } from '../chrome.js';
 import { buildBrowserBootstrapPrompt } from '../prompt-builder.js';
-import { parseEnvelope } from '../envelope.js';
+import { isValidEnvelope, parseEnvelope } from '../envelope.js';
 
 class AsyncMutex {
   constructor() {
@@ -93,8 +93,53 @@ export async function sendPrompt(prompt, { bootstrap = true } = {}) {
     const beforeCount = await assistantMessageCount(page);
     await fillAndSendPrompt(page, prompt);
     const raw = await waitForAssistantResponse(page, beforeCount);
-    return parseEnvelope(raw);
+    return await parseOrRepairEnvelope(page, raw);
   });
+}
+
+
+async function parseOrRepairEnvelope(page, raw, maxRepairAttempts = 2) {
+  let envelope = parseEnvelope(raw);
+  let previousRaw = raw;
+
+  for (let attempt = 1; attempt <= maxRepairAttempts && !isValidEnvelope(envelope); attempt += 1) {
+    const repairPrompt = buildJsonRepairPrompt(previousRaw, envelope, attempt, maxRepairAttempts);
+    const beforeCount = await assistantMessageCount(page);
+    await fillAndSendPrompt(page, repairPrompt);
+    previousRaw = await waitForAssistantResponse(page, beforeCount);
+    envelope = parseEnvelope(previousRaw);
+  }
+
+  if (!isValidEnvelope(envelope)) {
+    const error = new Error(`Browser service did not return a valid JSON envelope after ${maxRepairAttempts} repair attempt(s). Last parse error: ${envelope.parse_error ?? 'invalid envelope shape'}`);
+    error.status = 502;
+    error.code = 'invalid_browser_json_envelope';
+    error.raw_response = previousRaw;
+    throw error;
+  }
+
+  return envelope;
+}
+
+function buildJsonRepairPrompt(previousRaw, envelope, attempt, maxRepairAttempts) {
+  return [
+    `Your previous response was not a valid Browser LLM Bridge JSON envelope. Repair attempt ${attempt} of ${maxRepairAttempts}.`,
+    '',
+    `Validation error: ${envelope?.parse_error ?? 'invalid envelope shape'}`,
+    '',
+    'Previous response:',
+    String(previousRaw ?? '').slice(0, 12000),
+    '',
+    'Return exactly one valid JSON object and no Markdown fences.',
+    '',
+    'Allowed final answer envelope:',
+    '{"kind":"final","content":"text to return to the coding harness"}',
+    '',
+    'Allowed tool-call envelope:',
+    '{"kind":"tool_calls","tool_calls":[{"id":"call_unique_id","name":"tool_name_from_current_request_tools","arguments":{}}]}',
+    '',
+    'Do not add prose outside the JSON object.'
+  ].join('\n');
 }
 
 async function getOrCreatePage() {
@@ -120,7 +165,7 @@ async function bootstrapConversation(page) {
   const beforeCount = await assistantMessageCount(page);
   await fillAndSendPrompt(page, prompt);
   const raw = await waitForAssistantResponse(page, beforeCount);
-  const envelope = parseEnvelope(raw);
+  const envelope = await parseOrRepairEnvelope(page, raw);
   if (envelope.kind !== 'final' || !/READY/i.test(envelope.content ?? '')) {
     console.warn('ChatGPT bootstrap returned an unexpected response; continuing anyway.');
   }

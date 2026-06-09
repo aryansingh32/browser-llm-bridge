@@ -74,14 +74,15 @@ Expected loop:
 ```text
 1. Codex / Pi sends `/v1/responses` or `/v1/chat/completions`.
 2. The request includes instructions/messages/input and, when tools are available, `tools[]`.
-3. The proxy serializes the request-local tools into the browser-service prompt.
+3. The proxy serializes the fixed JSON protocol first, then request-local harness instructions, then request-local tools and conversation state into the browser-service prompt.
 4. The browser service returns a JSON envelope containing either final text or tool calls.
-5. The proxy validates that each requested tool name exists in the current request's tool set.
-6. The proxy returns OpenAI-compatible tool calls to Codex / Pi.
-7. Codex / Pi executes the tools locally.
-8. Codex / Pi sends a new REST request containing the tool result.
-9. The proxy forwards the updated state/tool result to the same browser-service session.
-10. The browser service produces the final answer or another tool call.
+5. The service adapter validates the envelope shape. If ChatGPT or another browser service returns malformed output, the adapter asks the service to repair it and fails closed if it still is not valid.
+6. The proxy validates that each requested tool name exists in the current request's tool set.
+7. The proxy returns OpenAI-compatible tool calls to Codex / Pi.
+8. Codex / Pi executes the tools locally.
+9. Codex / Pi sends a new REST request containing the tool result.
+10. The proxy forwards the updated state/tool result to the same browser-service session.
+11. The browser service produces the final answer or another tool call.
 ```
 
 ## Browser service adapter expectations
@@ -143,7 +144,7 @@ Do not invent tools when `tools[]` is missing. In that case the prompt must stat
 Browser LLM web apps are not official model APIs. They do not expose real API-level `system` messages, `tools`, `tool_choice`, model selection, reasoning-effort parameters, or streaming deltas. This project compensates by:
 
 - serializing the request into text;
-- requiring the browser service to answer with a strict JSON envelope;
+- requiring the browser service to answer with a strict JSON envelope and asking it to repair malformed output before failing closed;
 - parsing that envelope back into OpenAI-compatible response objects;
 - for `/v1/chat/completions` and `/v1/responses` with `stream=true`, emitting fake SSE chunks only after the browser response is complete.
 
@@ -169,7 +170,9 @@ npm run start
 `npm run check` should at least run JavaScript syntax checks. `npm run start` must run `start:chrome` and then `start:server`. The Chrome launcher must remain a cross-platform Node script; do not add OS-specific shell helpers unless they are strictly optional documentation examples. When changing protocol mapping, also run or add smoke tests for:
 
 - dynamic tool serialization;
+- dynamic harness system/developer instruction injection;
 - no-tools request serialization;
+- malformed JSON-envelope repair;
 - unknown tool-call rejection;
 - `/v1/responses` mapping;
 - `/v1/chat/completions` mapping;
