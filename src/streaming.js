@@ -121,7 +121,10 @@ export function streamChatCompletion(body, envelope, browserService, res) {
 
 export function streamResponses(body, envelope, browserService, res) {
   const response = envelopeToResponses(body, envelope, browserService);
+  streamResponsesObject(response, browserService, res);
+}
 
+export function streamResponsesObject(response, browserService, res) {
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');

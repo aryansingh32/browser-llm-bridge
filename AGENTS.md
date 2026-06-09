@@ -28,9 +28,9 @@ The proxy must never execute coding tools itself. Tool execution remains the res
    Keep the REST server generic. Service-specific behavior belongs in browser service adapters. ChatGPT is currently the only implemented adapter, but code should not prevent adding future adapters such as DeepSeek Web.
 
 3. Dynamic tools only.
-   Do not hardcode Codex, Pi, shell, file, edit, patch, or workspace tools in the bootstrap prompt. The available tool definitions must come from the incoming OpenAI-compatible REST request, typically `body.tools`.
+   Do not hardcode Codex, Pi, shell, file, edit, patch, or workspace tools in the browser protocol prompt. The available tool definitions must come from the incoming OpenAI-compatible REST request, typically `body.tools`.
 
-4. Minimal fixed bootstrap.
+4. Minimal fixed browser protocol.
    The fixed prompt in `system/browser-protocol.md` should only describe the JSON-envelope protocol and browser-transport rules. Task behavior, agent instructions, tools, and tool results must be serialized from each request.
 
 5. Dedicated Chrome profile only.
@@ -45,6 +45,9 @@ The proxy must never execute coding tools itself. Tool execution remains the res
 8. Preserve harness ownership of state.
    Codex / Pi owns the canonical conversation state, tool definitions, tool-call IDs, and tool-result history. The browser conversation is only a reasoning surface used by the proxy.
 
+9. No global single-chat mode.
+   Browser conversation routing may use disposable `per_request` chats or keyed `per_session` chats. If `per_session` cannot derive a reliable session key, it must automatically fall back to `per_request`. Do not add a shared global browser chat mode for all agents.
+
 ## Important files
 
 ```text
@@ -53,13 +56,14 @@ src/prompt-builder.js         Serializes incoming requests into browser-service 
 src/tools.js                  Normalizes and validates request-local tool definitions
 src/envelope.js               Parses browser JSON envelopes and maps them to API responses
 src/streaming.js              Fake SSE streaming for Chat Completions and Responses clients such as Pi
+src/session-router.js         Derives reliable browser session keys and falls back to per-request mode
 src/services/chatgpt.js       ChatGPT-specific service adapter and browser driver, including optional/required auth handling
 src/chrome.js                 Connects to Chrome DevTools Protocol and optionally launches Chrome
 src/chrome-profile.js         Resolves the dedicated Chrome profile path
 src/chrome-paths.js           Detects Chrome/Chromium/Edge executable paths
 src/config.js                 Environment configuration
 src/services/index.js         Auto-discovers and selects browser service adapters
-system/browser-protocol.md    Fixed browser protocol bootstrap
+system/browser-protocol.md    Fixed browser protocol instructions
 openapi.yaml                  Local REST interface description
 config/codex.config.example.toml Example Codex provider configuration
 config/pi.models.example.json Example Pi provider configuration for ~/.pi/agent/models.json
@@ -81,7 +85,7 @@ Expected loop:
 7. The proxy returns OpenAI-compatible tool calls to Codex / Pi.
 8. Codex / Pi executes the tools locally.
 9. Codex / Pi sends a new REST request containing the tool result.
-10. The proxy forwards the updated state/tool result to the same browser-service session.
+10. The proxy routes the updated state/tool result to a keyed browser-service session only when a reliable session key is present. Otherwise it uses a fresh disposable per-request chat.
 11. The browser service produces the final answer or another tool call.
 ```
 
@@ -153,6 +157,7 @@ Model and reasoning effort currently use whatever is selected in the attached br
 ## Safety and security constraints
 
 - Do not log full prompts by default; they may contain source code, secrets, or tool outputs.
+- Session-routing logs may include configured/effective mode, source, fallback reason, and short hashes of session identifiers. Never log the raw session key/header/body value.
 - Do not log browser cookies, authorization headers, local storage, or session data.
 - Keep the dedicated Chrome profile outside the project tree by default.
 - Do not add remote network exposure for the Chrome debug port.
@@ -178,6 +183,8 @@ npm run start
 - `/v1/chat/completions` mapping;
 - `/v1/chat/completions` and `/v1/responses` fake SSE mapping for `stream=true`;
 - tool-result follow-up request handling;
+- `per_session` routing with a reliable key and automatic fallback to `per_request` when no key is present;
+- `LOG_SESSION_ROUTING` diagnostics for both fallback and successful per-session reuse paths;
 - service registry/config selection.
 
 ## Coding style

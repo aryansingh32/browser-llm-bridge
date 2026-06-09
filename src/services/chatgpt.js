@@ -1,8 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { config } from '../config.js';
 import { getBrowser, isChromeCdpAvailable } from '../chrome.js';
-import { buildBrowserBootstrapPrompt } from '../prompt-builder.js';
 import { isValidEnvelope, parseEnvelope } from '../envelope.js';
+import { browserSessionLogInfo } from '../session-router.js';
 
 class AsyncMutex {
   constructor() {
@@ -24,6 +24,50 @@ class AsyncMutex {
   }
 }
 
+class AsyncSemaphore {
+  constructor(limit) {
+    this.limit = Math.max(1, Number(limit) || 1);
+    this.active = 0;
+    this.queue = [];
+  }
+
+  async run(fn) {
+    await this.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.release();
+    }
+  }
+
+  acquire() {
+    if (this.active < this.limit) {
+      this.active += 1;
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      this.queue.push(resolve);
+    }).then(() => {
+      this.active += 1;
+    });
+  }
+
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.queue.shift();
+    if (next) next();
+  }
+
+  stats() {
+    return {
+      limit: this.limit,
+      active: this.active,
+      queued: this.queue.length
+    };
+  }
+}
+
 export const service = {
   id: 'chatgpt',
   displayName: 'ChatGPT Web',
@@ -42,9 +86,8 @@ function getServiceBaseUrl() {
   return config.SERVICE_BASE_URL ?? service.defaultBaseUrl;
 }
 
-const mutex = new AsyncMutex();
-let pagePromise;
-let bootstrapped = false;
+const requestLimiter = new AsyncSemaphore(config.BROWSER_MAX_PARALLEL_REQUESTS);
+const sessions = new Map();
 
 const assistantSelectors = [
   '[data-message-author-role="assistant"]',
@@ -67,36 +110,130 @@ const stopSelectors = [
 ];
 
 export async function health() {
+  cleanupExpiredSessions();
   return {
     cdp_available: await isChromeCdpAvailable(),
-    chatgpt_page_ready: Boolean(pagePromise),
-    bootstrapped,
+    conversation_mode: config.BROWSER_CONVERSATION_MODE,
+    active_browser_sessions: sessions.size,
+    close_tab_after_response: config.BROWSER_CLOSE_TAB_AFTER_RESPONSE,
+    max_parallel_requests: requestLimiter.stats(),
     auth_mode: getAuthMode(),
     supports_anonymous: service.supportsAnonymous
   };
 }
 
 export async function resetSession() {
-  if (pagePromise) {
-    const page = await pagePromise;
-    await page.close().catch(() => {});
+  const closeTasks = [];
+  for (const state of sessions.values()) {
+    closeTasks.push(closeSessionState(state));
   }
-  pagePromise = undefined;
-  bootstrapped = false;
+  sessions.clear();
+  await Promise.allSettled(closeTasks);
 }
 
-export async function sendPrompt(prompt, { bootstrap = true } = {}) {
-  return mutex.run(async () => {
-    const page = await getOrCreatePage();
-    if (bootstrap && !bootstrapped) await bootstrapConversation(page);
+export async function sendPrompt(prompt, { browserSession } = {}) {
+  const session = normalizeBrowserSession(browserSession);
+  cleanupExpiredSessions();
 
-    const beforeCount = await assistantMessageCount(page);
-    await fillAndSendPrompt(page, prompt);
-    const raw = await waitForAssistantResponse(page, beforeCount);
-    return await parseOrRepairEnvelope(page, raw);
+  if (session.mode === 'per_session' && session.key) {
+    const { state, created } = getOrCreateSessionState(session.key);
+    logBrowserSessionAction(session, created ? 'create_session_chat' : 'reuse_session_chat');
+    return state.mutex.run(async () => requestLimiter.run(async () => {
+      state.lastUsedAt = Date.now();
+      const page = await state.pagePromise;
+      const envelope = await sendPromptOnPage(page, prompt);
+      state.lastUsedAt = Date.now();
+      return envelope;
+    }));
+  }
+
+  logBrowserSessionAction(session, 'create_disposable_chat');
+  return requestLimiter.run(async () => {
+    const page = await createChatPage();
+    try {
+      return await sendPromptOnPage(page, prompt);
+    } finally {
+      if (config.BROWSER_CLOSE_TAB_AFTER_RESPONSE) {
+        await page.close().catch(() => {});
+        logBrowserSessionAction(session, 'close_disposable_chat');
+      }
+    }
   });
 }
 
+function normalizeBrowserSession(browserSession) {
+  if (browserSession?.mode === 'per_session' && typeof browserSession.key === 'string' && browserSession.key.trim()) {
+    return {
+      ...browserSession,
+      mode: 'per_session',
+      key: browserSession.key.trim(),
+      source: browserSession.source ?? 'unknown'
+    };
+  }
+
+  return {
+    ...(browserSession ?? {}),
+    mode: 'per_request',
+    key: browserSession?.key ?? null,
+    source: browserSession?.source ?? 'fallback'
+  };
+}
+
+function getOrCreateSessionState(key) {
+  const existing = sessions.get(key);
+  if (existing) return { state: existing, created: false };
+
+  const state = {
+    key,
+    mutex: new AsyncMutex(),
+    createdAt: Date.now(),
+    lastUsedAt: Date.now(),
+    pagePromise: createChatPage()
+  };
+  sessions.set(key, state);
+  return { state, created: true };
+}
+
+function logBrowserSessionAction(session, action) {
+  if (!config.LOG_SESSION_ROUTING) return;
+  const info = browserSessionLogInfo(session);
+  console.info([
+    '[browser-session]',
+    `service=${service.id}`,
+    `action=${action}`,
+    `effective=${info.effective_mode}`,
+    `source=${info.session_source}`,
+    `session_key_hash=${info.session_key_hash ?? 'none'}`,
+    `active_sessions=${sessions.size}`,
+    `close_disposable=${config.BROWSER_CLOSE_TAB_AFTER_RESPONSE}`
+  ].join(' '));
+}
+
+function cleanupExpiredSessions() {
+  const ttlMs = config.BROWSER_SESSION_IDLE_TTL_SECONDS * 1000;
+  const now = Date.now();
+  for (const [key, state] of sessions.entries()) {
+    if (now - state.lastUsedAt <= ttlMs) continue;
+    sessions.delete(key);
+    closeSessionState(state).catch(() => {});
+  }
+}
+
+async function closeSessionState(state) {
+  try {
+    const page = await state.pagePromise;
+    await page.close().catch(() => {});
+  } catch {
+    // ignore broken session pages during cleanup/reset
+  }
+}
+
+async function sendPromptOnPage(page, prompt) {
+  const beforeCount = await assistantMessageCount(page);
+  await fillAndSendPrompt(page, prompt);
+  const raw = await waitForAssistantResponse(page, beforeCount);
+  return await parseOrRepairEnvelope(page, raw);
+}
 
 async function parseOrRepairEnvelope(page, raw, maxRepairAttempts = 2) {
   let envelope = parseEnvelope(raw);
@@ -142,34 +279,17 @@ function buildJsonRepairPrompt(previousRaw, envelope, attempt, maxRepairAttempts
   ].join('\n');
 }
 
-async function getOrCreatePage() {
-  if (!pagePromise) {
-    pagePromise = (async () => {
-      const browser = await getBrowser({ startUrl: getServiceBaseUrl() });
-      const contexts = browser.contexts();
-      const context = contexts[0] ?? await browser.newContext();
-      const page = await context.newPage();
-      page.setDefaultTimeout(config.BROWSER_ACTION_TIMEOUT_MS);
-      page.setDefaultNavigationTimeout(config.BROWSER_ACTION_TIMEOUT_MS);
-      await page.goto(getServiceBaseUrl(), { waitUntil: 'domcontentloaded' });
-      await enforceAuthPolicy(page);
-      await waitForPromptInput(page);
-      return page;
-    })();
-  }
-  return pagePromise;
-}
-
-async function bootstrapConversation(page) {
-  const prompt = await buildBrowserBootstrapPrompt();
-  const beforeCount = await assistantMessageCount(page);
-  await fillAndSendPrompt(page, prompt);
-  const raw = await waitForAssistantResponse(page, beforeCount);
-  const envelope = await parseOrRepairEnvelope(page, raw);
-  if (envelope.kind !== 'final' || !/READY/i.test(envelope.content ?? '')) {
-    console.warn('ChatGPT bootstrap returned an unexpected response; continuing anyway.');
-  }
-  bootstrapped = true;
+async function createChatPage() {
+  const browser = await getBrowser({ startUrl: getServiceBaseUrl() });
+  const contexts = browser.contexts();
+  const context = contexts[0] ?? await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(config.BROWSER_ACTION_TIMEOUT_MS);
+  page.setDefaultNavigationTimeout(config.BROWSER_ACTION_TIMEOUT_MS);
+  await page.goto(getServiceBaseUrl(), { waitUntil: 'domcontentloaded' });
+  await enforceAuthPolicy(page);
+  await waitForPromptInput(page);
+  return page;
 }
 
 function getAuthMode() {

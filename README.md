@@ -52,7 +52,7 @@ Future services are added by creating one adapter file under `src/services/`. `s
 
 The proxy does **not** hardcode Codex, Pi, shell, file, edit, or patch tools.
 
-The browser bootstrap contains only transport/protocol rules, loaded from:
+The fixed browser protocol prompt contains only transport/protocol rules, loaded from:
 
 ```text
 system/browser-protocol.md
@@ -75,8 +75,9 @@ This project drives a web UI, not a real model API:
 - The proxy therefore asks the browser service to return a JSON envelope and translates that envelope to OpenAI-compatible objects. If the browser service wraps the JSON in a Markdown fence or adds small prose around it, the adapter extracts the first balanced JSON object and validates that envelope. If no valid envelope can be extracted, the adapter asks the browser service to repair the answer before failing closed.
 - UI selectors can break when the web app changes.
 - `/v1/chat/completions` and `/v1/responses` both support fake SSE streaming by waiting for the browser response and then emitting OpenAI-compatible stream chunks. This satisfies clients that require `stream=true`, but it is not real token-by-token browser streaming.
-- Concurrency is serialized through a mutex because one browser conversation cannot safely process multiple turns at the same time.
-- The first message in the browser tab is a bootstrap user message that simulates a system message; web UIs usually have no system-role input field.
+- Browser conversation routing supports `per_request` and `per_session`. There is intentionally no global single-chat mode.
+- In `per_session` mode, requests are routed to a session-specific browser chat only when a reliable session key is present. Without such a key, the bridge automatically falls back to `per_request`.
+- Browser requests can run concurrently across different disposable tabs/sessions up to `BROWSER_MAX_PARALLEL_REQUESTS`. Turns inside the same session are serialized.
 - Model selection and reasoning effort use whatever is selected in the browser UI unless service-specific UI automation is added later.
 
 Use it only as a local experiment with your own local browser profile. Logged-in use is optional for services that support anonymous access, but logged-in sessions may have different limits/features.
@@ -93,7 +94,8 @@ Use it only as a local experiment with your own local browser profile. Logged-in
 - Optional bearer-token protection for the local proxy
 - Chrome CDP attach or optional Chrome launch
 - Dedicated persistent Chrome profile for this proxy
-- Browser-protocol bootstrap from `system/browser-protocol.md`
+- Browser-protocol prompt from `system/browser-protocol.md`
+- Disposable per-request browser chats by default, with optional per-session routing when a reliable session key is provided
 - Auto-discovered service adapter registry with ChatGPT as the first adapter
 - Dynamic request-local tool injection from OpenAI-compatible `tools` fields
 - Dynamic harness instruction injection from Responses `instructions` and Chat Completions `system`/`developer` messages
@@ -233,6 +235,11 @@ LOCAL_API_KEY=local-dev-token
 SYSTEM_PROMPT_PATH=system/browser-protocol.md
 SERVICE_BASE_URL=
 SERVICE_AUTH_MODE=optional
+BROWSER_CONVERSATION_MODE=per_request
+BROWSER_SESSION_HEADER=X-Browser-LLM-Session
+BROWSER_CLOSE_TAB_AFTER_RESPONSE=true
+BROWSER_SESSION_IDLE_TTL_SECONDS=1800
+BROWSER_MAX_PARALLEL_REQUESTS=2
 CHROME_DEBUG_HOST=127.0.0.1
 CHROME_DEBUG_PORT=9222
 CHROME_AUTO_LAUNCH=false
@@ -243,6 +250,7 @@ BROWSER_ACTION_TIMEOUT_MS=120000
 BROWSER_RESPONSE_STABLE_MS=2500
 BROWSER_MAX_RESPONSE_WAIT_MS=600000
 LOG_FORMAT=dev
+LOG_SESSION_ROUTING=true
 ```
 
 `SERVICE_BASE_URL` may be left empty to use the selected service default. For `BROWSER_SERVICE=chatgpt`, that default is `https://chatgpt.com`.
@@ -255,6 +263,31 @@ LOG_FORMAT=dev
 Anonymous browser sessions can have lower limits, fewer model/options, CAPTCHA/interstitial prompts, or different UI behavior depending on the service.
 
 `SYSTEM_PROMPT_PATH` is intentionally only the browser protocol. Do not put static Codex/Pi tools there. The active tool list must come from the current REST request.
+
+`BROWSER_CONVERSATION_MODE` controls how browser chats are used:
+
+- `per_request` opens a fresh disposable browser chat for every REST request. This is the default and the safest stateless mode. It avoids cross-agent contamination and works even when the client provides no session id.
+- `per_session` reuses one browser chat per reliable session key. The key can come from the configured `BROWSER_SESSION_HEADER`, from `browser_session_id` / `browser_llm_session` in the JSON body or metadata, or from a known `previous_response_id` produced earlier by this bridge. If no reliable key is found, the bridge automatically falls back to `per_request`.
+
+There is no global single-chat mode. A shared browser chat is unsafe for parallel coding agents because unrelated tool schemas, tool results, and project instructions can contaminate each other.
+
+`BROWSER_CLOSE_TAB_AFTER_RESPONSE=true` closes disposable `per_request` tabs after a valid JSON envelope is parsed. `BROWSER_MAX_PARALLEL_REQUESTS` limits concurrent browser turns across all sessions/tabs.
+
+`LOG_SESSION_ROUTING=true` prints one routing line per model request, plus one browser-action line from the active service adapter. This is the fastest way to debug why `per_session` is behaving like `per_request`. Example fallback log:
+
+```text
+[browser-session] POST /v1/chat/completions configured=per_session effective=per_request source=fallback:no-reliable-session-key fallback=true reason=no-reliable-session-key session_key_hash=... previous_response_id_hash=none previous_response_id_known=n/a model=browser-llm-bridge stream=true
+[browser-session] service=chatgpt action=create_disposable_chat effective=per_request source=fallback:no-reliable-session-key session_key_hash=... active_sessions=0 close_disposable=true
+```
+
+Example successful per-session reuse:
+
+```text
+[browser-session] POST /v1/chat/completions configured=per_session effective=per_session source=header:X-Browser-LLM-Session fallback=false reason=none session_key_hash=8c2f1a12d7bc previous_response_id_hash=none previous_response_id_known=n/a model=browser-llm-bridge stream=true
+[browser-session] service=chatgpt action=reuse_session_chat effective=per_session source=header:X-Browser-LLM-Session session_key_hash=8c2f1a12d7bc active_sessions=1 close_disposable=true
+```
+
+The actual session key is never logged; only a short hash is printed. Set `LOG_SESSION_ROUTING=false` to disable these routing logs.
 
 `CHROME_AUTO_LAUNCH=true` lets the proxy start Chrome when no debug endpoint is available. It uses the same dedicated profile behavior as `npm run start:chrome`. Manual startup is usually clearer because you can see whether the browser-service tab has a usable prompt or needs login.
 
@@ -352,12 +385,11 @@ curl http://127.0.0.1:11434/v1/responses \
   }'
 ```
 
-Reset the browser tab/session used by the proxy:
+Reset all reusable browser sessions currently tracked by the proxy:
 
 ```bash
 curl -X POST http://127.0.0.1:11434/admin/reset-browser-session \
   -H "Authorization: Bearer local-dev-token"
-```
 
 ## Codex configuration
 
@@ -539,6 +571,13 @@ Open the attached Chrome window, log in to the configured browser service, then 
 ### `Could not find ChatGPT prompt input`
 
 The ChatGPT DOM may have changed, the anonymous prompt may be unavailable, an interstitial may be blocking input, or the dedicated profile may need manual login. Update the ChatGPT adapter selectors in `src/services/chatgpt.js` only if the UI changed. Future browser services should use their own selector module instead of changing the generic server layer.
+
+
+### `per_session` still opens a new ChatGPT chat for every request
+
+Check the `[browser-session]` log line for `effective=per_request`. If you see `configured=per_session effective=per_request reason=no-reliable-session-key`, the client did not send a reliable session key. The bridge then intentionally falls back to a disposable request chat to avoid cross-agent contamination.
+
+A reliable key can be supplied through `X-Browser-LLM-Session`, `browser_session_id`, `browser_llm_session`, `metadata.browser_session_id`, `metadata.browser_llm_session`, `metadata.session_id`, `user`, or a known `previous_response_id` returned earlier by the bridge. Some clients, including certain Pi configurations, may not send custom headers or stable user/session fields; in that case `per_session` cannot be used reliably and the fallback is expected.
 
 ### A client expects streaming
 

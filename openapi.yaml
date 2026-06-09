@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Browser LLM Bridge
-  version: 0.11.0
-  description: OpenAI-compatible local REST bridge for routing coding-agent model requests through a browser-hosted LLM session.
+  version: 0.15.0
+  description: OpenAI-compatible local REST bridge for routing coding-agent model requests through browser-hosted LLM sessions.
 servers:
   - url: http://127.0.0.1:11434
 components:
@@ -69,7 +69,7 @@ paths:
           description: Chat Completions-compatible object or fake SSE stream translated from the browser JSON envelope
   /admin/reset-browser-session:
     post:
-      summary: Close the active browser-service tab and force a fresh bootstrap on next request
+      summary: Close reusable browser-service sessions tracked by the proxy
       responses:
         '200':
           description: Reset confirmation
