@@ -1,8 +1,8 @@
-import { config } from './config.js';
-import { getBrowserProtocolInstructions } from './instructions.js';
-import { isChromeCdpAvailable } from './chrome.js';
-import { getDefaultDedicatedChromeUserDataDir } from './chrome-profile.js';
-import { getActiveBrowserService, listBrowserServiceDefinitions } from './services/index.js';
+import { config } from '../src/config.js';
+import { getBrowserProtocolInstructions } from '../src/instructions.js';
+import { isChromeCdpAvailable } from '../src/chrome.js';
+import { getDefaultDedicatedChromeUserDataDir } from '../src/chrome-profile.js';
+import { getActiveBrowserService, listBrowserServiceDefinitions } from '../src/services/index.js';
 
 const browserService = await getActiveBrowserService();
 const supportedServices = await listBrowserServiceDefinitions();
@@ -18,14 +18,9 @@ console.log({
   supportedServices: supportedServices.map((service) => service.id),
   backend: browserService.backend,
   serviceBaseUrl: browserService.baseUrl,
-  serviceAuthMode: browserService.authMode,
   serviceSupportsAnonymous: browserService.supportsAnonymous,
-  browserConversationMode: config.BROWSER_CONVERSATION_MODE,
-  browserSessionHeader: config.BROWSER_SESSION_HEADER,
-  browserCloseTabAfterResponse: config.BROWSER_CLOSE_TAB_AFTER_RESPONSE,
-  browserSessionIdleTtlSeconds: config.BROWSER_SESSION_IDLE_TTL_SECONDS,
-  browserMaxParallelRequests: config.BROWSER_MAX_PARALLEL_REQUESTS,
-  sessionRoutingLogging: config.LOG_SESSION_ROUTING,
+  browserConversationMode: 'per_request',
+  responseStoreDir: config.responseStoreDir,
   chromeDebugUrl: config.chromeDebugUrl,
   chromeAutoLaunch: config.CHROME_AUTO_LAUNCH,
   chromePath: config.CHROME_PATH ?? null,
@@ -34,6 +29,7 @@ console.log({
   chromeProfileDirectory: config.CHROME_PROFILE_DIRECTORY ?? null,
   localAuthEnabled: Boolean(config.LOCAL_API_KEY),
   browserProtocolPath: config.systemPromptPath,
+  browserCloseTabAfterResponse: config.BROWSER_CLOSE_TAB_AFTER_RESPONSE,
   browserProtocolChars: browserProtocol.length,
   chromeCdpAvailable: await isChromeCdpAvailable()
 });

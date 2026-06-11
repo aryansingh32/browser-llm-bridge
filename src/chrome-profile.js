@@ -11,18 +11,23 @@ export function getDefaultDedicatedChromeUserDataDir() {
   return path.join(os.tmpdir(), 'browser-llm-bridge', 'chrome-user-data');
 }
 
-export function prepareChromeLaunchProfile(options = {}) {
-  const userDataDir = hasText(options.userDataDir)
-    ? options.userDataDir.trim()
-    : hasText(process.env.CHROME_USER_DATA_DIR)
-      ? process.env.CHROME_USER_DATA_DIR.trim()
-      : getDefaultDedicatedChromeUserDataDir();
+function firstText(...values) {
+  for (const value of values) {
+    if (hasText(value)) return value.trim();
+  }
+  return undefined;
+}
 
-  const profileDirectory = hasText(options.profileDirectory)
-    ? options.profileDirectory.trim()
-    : hasText(process.env.CHROME_PROFILE_DIRECTORY)
-      ? process.env.CHROME_PROFILE_DIRECTORY.trim()
-      : 'Default';
+export function prepareChromeLaunchProfile(options = {}) {
+  const userDataDir = firstText(
+    options.userDataDir,
+    process.env.CHROME_USER_DATA_DIR
+  ) ?? getDefaultDedicatedChromeUserDataDir();
+
+  const profileDirectory = firstText(
+    options.profileDirectory,
+    process.env.CHROME_PROFILE_DIRECTORY
+  ) ?? 'Default';
 
   return {
     mode: 'dedicated',

@@ -44,7 +44,7 @@ const service = await getBrowserServiceDefinition(serviceId);
 const host = cli.host ?? env('CHROME_DEBUG_HOST', '127.0.0.1');
 const port = cli.port ?? env('CHROME_DEBUG_PORT', '9222');
 const chromePath = cli.chromePath ?? env('CHROME_PATH', findChromeExecutable());
-const startUrl = cli.url ?? env('SERVICE_BASE_URL', service.defaultBaseUrl);
+const startUrl = cli.url ?? service.defaultBaseUrl;
 const debugUrl = `http://${host}:${port}`;
 
 if (!chromePath) {

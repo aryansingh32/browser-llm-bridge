@@ -80,9 +80,8 @@ export async function getActiveBrowserService() {
   const service = adapter.service;
   return {
     ...service,
-    baseUrl: config.SERVICE_BASE_URL ?? service.defaultBaseUrl,
+    baseUrl: service.defaultBaseUrl,
     localModelId: config.LOCAL_MODEL_ID ?? service.defaultModelId,
-    authMode: config.SERVICE_AUTH_MODE ?? service.defaultAuthMode ?? 'optional',
     supportsAnonymous: Boolean(service.supportsAnonymous),
     async health() {
       return adapter.health();

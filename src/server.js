@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import helmet from 'helmet';
 import morgan from 'morgan';
@@ -7,39 +9,17 @@ import { requireLocalAuth, errorHandler } from './middleware.js';
 import { buildChatCompletionsBrowserPrompt, buildResponsesBrowserPrompt } from './prompt-builder.js';
 import { envelopeToChatCompletion, envelopeToResponses } from './envelope.js';
 import { streamChatCompletion, streamResponsesObject } from './streaming.js';
-import { assertEnvelopeUsesOnlyRequestTools, toolNamesFromChat, toolNamesFromResponses } from './tools.js';
+import { toolNamesFromChat, toolNamesFromResponses, validateEnvelopeToolCalls } from './tools.js';
 import { getActiveBrowserService } from './services/index.js';
-import { browserSessionLogInfo, registerResponseSession, resolveBrowserSession, sessionRouterStats } from './session-router.js';
+import { loadPreviousResponseChain, responseStoreStats, saveResponseRecord } from './response-store.js';
 
-const app = express();
-const browserService = await getActiveBrowserService();
+export const app = express();
+export const browserService = await getActiveBrowserService();
 
 app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '20mb' }));
 if (config.LOG_FORMAT !== 'none') app.use(morgan(config.LOG_FORMAT));
-
-function logBrowserSessionRouting(req, endpoint, body, browserSession) {
-  if (!config.LOG_SESSION_ROUTING) return;
-
-  const info = browserSessionLogInfo(browserSession);
-  const parts = [
-    `[browser-session] ${req.method} ${endpoint}`,
-    `configured=${info.configured_mode}`,
-    `effective=${info.effective_mode}`,
-    `source=${info.session_source}`,
-    `fallback=${info.fallback}`,
-    `reason=${info.fallback_reason ?? 'none'}`,
-    `session_key_hash=${info.session_key_hash ?? 'none'}`,
-    `previous_response_id_hash=${info.previous_response_id_hash ?? 'none'}`,
-    `previous_response_id_known=${info.previous_response_id_known ?? 'n/a'}`,
-    `model=${body?.model ?? 'none'}`,
-    `stream=${Boolean(body?.stream)}`
-  ];
-
-  console.info(parts.join(' '));
-}
-
 
 app.get('/healthz', async (_req, res) => {
   res.json({
@@ -52,7 +32,7 @@ app.get('/healthz', async (_req, res) => {
       base_url: browserService.baseUrl
     },
     chrome_debug_url: config.chromeDebugUrl,
-    browser_session_routing: sessionRouterStats(),
+    response_store: await responseStoreStats(),
     browser: await browserService.health()
   });
 });
@@ -67,13 +47,12 @@ app.get('/v1/models', (_req, res) => {
 app.post('/v1/responses', async (req, res, next) => {
   try {
     const body = { ...(req.body ?? {}), model: mapModel(req.body?.model, browserService) };
-    const browserSession = resolveBrowserSession(req, body);
-    logBrowserSessionRouting(req, '/v1/responses', body, browserSession);
-    const prompt = await buildResponsesBrowserPrompt(body, browserService);
-    const envelope = await browserService.sendPrompt(prompt, { browserSession });
-    assertEnvelopeUsesOnlyRequestTools(envelope, toolNamesFromResponses(body));
+    const previousResponseChain = await loadPreviousResponseChain(body.previous_response_id);
+    const prompt = await buildResponsesBrowserPrompt(body, browserService, { previousResponseChain });
+    const envelope = await browserService.sendPrompt(prompt);
+    validateEnvelopeToolCalls(envelope, toolNamesFromResponses(body));
     const response = envelopeToResponses(body, envelope, browserService);
-    registerResponseSession(response.id, browserSession);
+    await saveResponseRecord({ requestBody: body, response, envelope });
 
     if (body.stream) {
       streamResponsesObject(response, browserService, res);
@@ -96,11 +75,9 @@ app.post('/v1/responses/compact', async (req, res, next) => {
       '',
       JSON.stringify(body, null, 2)
     ].join('\n');
-    const browserSession = resolveBrowserSession(req, body);
-    logBrowserSessionRouting(req, '/v1/responses/compact', body, browserSession);
-    const envelope = await browserService.sendPrompt(compactPrompt, { browserSession });
+    const envelope = await browserService.sendPrompt(compactPrompt);
     const response = envelopeToResponses(body, envelope, browserService);
-    registerResponseSession(response.id, browserSession);
+    await saveResponseRecord({ requestBody: body, response, envelope });
     res.json(response);
   } catch (error) {
     next(error);
@@ -111,11 +88,9 @@ app.post('/v1/chat/completions', async (req, res, next) => {
   try {
     const body = { ...(req.body ?? {}), model: mapModel(req.body?.model, browserService) };
 
-    const browserSession = resolveBrowserSession(req, body);
-    logBrowserSessionRouting(req, '/v1/chat/completions', body, browserSession);
     const prompt = await buildChatCompletionsBrowserPrompt(body, browserService);
-    const envelope = await browserService.sendPrompt(prompt, { browserSession });
-    assertEnvelopeUsesOnlyRequestTools(envelope, toolNamesFromChat(body));
+    const envelope = await browserService.sendPrompt(prompt);
+    validateEnvelopeToolCalls(envelope, toolNamesFromChat(body));
 
     if (body.stream) {
       streamChatCompletion(body, envelope, browserService, res);
@@ -144,8 +119,15 @@ app.get('/api/tags', requireLocalAuth, (_req, res) => {
 
 app.use(errorHandler);
 
-app.listen(config.PORT, config.HOST, () => {
-  console.log(`browser-llm-bridge listening on http://${config.HOST}:${config.PORT}`);
-  console.log(`local model: ${browserService.localModelId} -> ${browserService.displayName} browser backend at ${browserService.baseUrl}`);
-  console.log(`Chrome CDP endpoint: ${config.chromeDebugUrl}`);
-});
+export function startServer() {
+  return app.listen(config.PORT, config.HOST, () => {
+    console.log(`browser-llm-bridge listening on http://${config.HOST}:${config.PORT}`);
+    console.log(`local model: ${browserService.localModelId} -> ${browserService.displayName} browser backend at ${browserService.baseUrl}`);
+    console.log(`Chrome CDP endpoint: ${config.chromeDebugUrl}`);
+  });
+}
+
+const isMainModule = process.argv[1]
+  && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+
+if (isMainModule) startServer();

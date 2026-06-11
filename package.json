@@ -1,6 +1,6 @@
 {
   "name": "browser-llm-bridge",
-  "version": "0.16.0",
+  "version": "0.20.6",
   "private": true,
   "description": "OpenAI-compatible local REST bridge for routing coding-agent model requests through a browser-hosted LLM session.",
   "type": "module",
@@ -13,7 +13,11 @@
     "dev": "node --watch src/server.js",
     "start:chrome": "node scripts/start-chrome-debug.js",
     "smoke": "node scripts/smoke-test.js",
-    "check": "node src/check-config.js"
+    "check": "npm run check:config && npm run check:syntax && npm run check:modules && npm run lint",
+    "lint": "eslint .",
+    "check:config": "node scripts/check-config.js",
+    "check:modules": "node scripts/check-modules.js",
+    "check:syntax": "node scripts/check-syntax.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
@@ -22,5 +26,14 @@
     "morgan": "^1.10.0",
     "playwright-core": "^1.49.1",
     "zod": "^3.24.1"
-  }
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "eslint": "^9.39.1",
+    "eslint-plugin-import": "^2.32.0",
+    "eslint-plugin-sonarjs": "^3.0.5",
+    "globals": "^15.15.0",
+    "ts-api-utils": "^2.5.0"
+  },
+  "license": "MIT"
 }

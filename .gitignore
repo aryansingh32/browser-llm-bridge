@@ -6,3 +6,7 @@ npm-debug.log*
 # Local browser data must never be committed.
 .chrome-profiles/
 chrome-profiles/
+
+# Optional local response-store override.
+.response-store/
+responses/

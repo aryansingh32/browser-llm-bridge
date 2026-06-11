@@ -10,7 +10,7 @@ sandbox_mode = "workspace-write"
 [model_providers.browser_llm_bridge]
 name = "Browser LLM Bridge"
 base_url = "http://127.0.0.1:11434/v1"
-env_key = "CODEX_PROXY_API_KEY"
+env_key = "LOCAL_API_KEY"
 wire_api = "responses"
 request_max_retries = 1
 stream_max_retries = 0

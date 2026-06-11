@@ -8,75 +8,52 @@ function normalizeJsonSchema(schema) {
   return { type: 'object', properties: {} };
 }
 
+function responsesFunctionTool(name, source) {
+  return {
+    type: 'function',
+    name,
+    description: source.description ?? '',
+    parameters: normalizeJsonSchema(source.parameters),
+    strict: source.strict ?? undefined
+  };
+}
+
+function chatFunctionTool(name, source) {
+  return {
+    type: 'function',
+    function: {
+      name,
+      description: source.description ?? '',
+      parameters: normalizeJsonSchema(source.parameters),
+      strict: source.strict ?? undefined
+    }
+  };
+}
+
+function normalizeResponsesTool(tool) {
+  const normalized = safeObject(tool);
+  if (normalized.type !== 'function') return normalized;
+  if (normalized.name) return responsesFunctionTool(normalized.name, normalized);
+  if (normalized.function?.name) return responsesFunctionTool(normalized.function.name, normalized.function);
+  return normalized;
+}
+
+function normalizeChatTool(tool) {
+  const normalized = safeObject(tool);
+  if (normalized.type !== 'function') return normalized;
+  if (normalized.function?.name) return chatFunctionTool(normalized.function.name, normalized.function);
+  if (normalized.name) return chatFunctionTool(normalized.name, normalized);
+  return normalized;
+}
+
 export function normalizeResponsesTools(body) {
   if (!Array.isArray(body?.tools)) return [];
-
-  return body.tools.map((tool) => {
-    const normalized = safeObject(tool);
-
-    // OpenAI Responses API function tool shape:
-    // { type: 'function', name, description, parameters, strict }
-    if (normalized.type === 'function' && normalized.name) {
-      return {
-        type: 'function',
-        name: normalized.name,
-        description: normalized.description ?? '',
-        parameters: normalizeJsonSchema(normalized.parameters),
-        strict: normalized.strict ?? undefined
-      };
-    }
-
-    // Chat Completions tool shape sometimes forwarded through a Responses endpoint:
-    // { type: 'function', function: { name, description, parameters } }
-    if (normalized.type === 'function' && normalized.function?.name) {
-      return {
-        type: 'function',
-        name: normalized.function.name,
-        description: normalized.function.description ?? '',
-        parameters: normalizeJsonSchema(normalized.function.parameters),
-        strict: normalized.function.strict ?? undefined
-      };
-    }
-
-    return normalized;
-  });
+  return body.tools.map(normalizeResponsesTool);
 }
 
 export function normalizeChatTools(body) {
   if (!Array.isArray(body?.tools)) return [];
-
-  return body.tools.map((tool) => {
-    const normalized = safeObject(tool);
-
-    // OpenAI Chat Completions tool shape:
-    // { type: 'function', function: { name, description, parameters } }
-    if (normalized.type === 'function' && normalized.function?.name) {
-      return {
-        type: 'function',
-        function: {
-          name: normalized.function.name,
-          description: normalized.function.description ?? '',
-          parameters: normalizeJsonSchema(normalized.function.parameters),
-          strict: normalized.function.strict ?? undefined
-        }
-      };
-    }
-
-    // Responses-style function tools are normalized into Chat-style function tools.
-    if (normalized.type === 'function' && normalized.name) {
-      return {
-        type: 'function',
-        function: {
-          name: normalized.name,
-          description: normalized.description ?? '',
-          parameters: normalizeJsonSchema(normalized.parameters),
-          strict: normalized.strict ?? undefined
-        }
-      };
-    }
-
-    return normalized;
-  });
+  return body.tools.map(normalizeChatTool);
 }
 
 export function toolNamesFromResponses(body) {
@@ -91,23 +68,15 @@ export function toolNamesFromChat(body) {
     .map((tool) => tool.function.name);
 }
 
-export function assertEnvelopeUsesOnlyRequestTools(envelope, allowedToolNames) {
+export function validateEnvelopeToolCalls(envelope, allowedToolNames) {
   if (envelope?.kind !== 'tool_calls') return;
+  const allowed = new Set(allowedToolNames ?? []);
+  const unknown = envelope.tool_calls.filter((call) => !allowed.has(call.name));
 
-  const allowed = new Set(allowedToolNames);
-  const invalid = envelope.tool_calls
-    .map((call) => call?.name)
-    .filter((name) => typeof name !== 'string' || !allowed.has(name));
-
-  if (invalid.length === 0) return;
-
-  const uniqueInvalid = [...new Set(invalid.map((name) => String(name)))]
-    .filter(Boolean)
-    .join(', ');
-  const uniqueAllowed = [...allowed].join(', ') || '(no tools supplied in this request)';
-
-  const error = new Error(`Browser service requested tool(s) not present in the current REST request: ${uniqueInvalid}. Allowed tools: ${uniqueAllowed}`);
-  error.status = 502;
-  error.code = 'invalid_browser_tool_call';
-  throw error;
+  if (unknown.length > 0) {
+    const error = new Error(`Browser service requested tool(s) that were not present in this request: ${unknown.map((call) => call.name).join(', ')}`);
+    error.status = 502;
+    error.code = 'unknown_browser_tool_call';
+    throw error;
+  }
 }

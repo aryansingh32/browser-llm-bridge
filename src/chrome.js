@@ -29,29 +29,26 @@ export async function isChromeCdpAvailable() {
   }
 }
 
-export async function ensureChromeCdp({ startUrl = 'about:blank' } = {}) {
-  if (await isChromeCdpAvailable()) return;
+function assertAutoLaunchAllowed() {
+  if (config.CHROME_AUTO_LAUNCH) return;
+  throw new Error(
+    `Chrome CDP is not reachable at ${config.chromeDebugUrl}. Start Chrome with npm run start:chrome, or set CHROME_AUTO_LAUNCH=true.`
+  );
+}
 
-  if (!config.CHROME_AUTO_LAUNCH) {
-    throw new Error(
-      `Chrome CDP is not reachable at ${config.chromeDebugUrl}. Start Chrome with npm run start:chrome, or set CHROME_AUTO_LAUNCH=true.`
-    );
-  }
-
+function getChromePath() {
   const chromePath = config.CHROME_PATH ?? findChromeExecutable();
-  if (!chromePath) {
-    throw new Error('Could not find Chrome. Set CHROME_PATH in .env.');
-  }
+  if (chromePath) return chromePath;
+  throw new Error('Could not find Chrome. Set CHROME_PATH in .env.');
+}
 
-  if (config.CHROME_DEBUG_HOST !== '127.0.0.1' && config.CHROME_DEBUG_HOST !== 'localhost') {
-    throw new Error(`Refusing to launch Chrome with non-local debug host: ${config.CHROME_DEBUG_HOST}.`);
-  }
+function assertLocalDebugHost() {
+  const allowedHosts = new Set(['127.0.0.1', 'localhost']);
+  if (allowedHosts.has(config.CHROME_DEBUG_HOST)) return;
+  throw new Error(`Refusing to launch Chrome with non-local debug host: ${config.CHROME_DEBUG_HOST}.`);
+}
 
-  const launchProfile = prepareChromeLaunchProfile({
-    userDataDir: config.CHROME_USER_DATA_DIR,
-    profileDirectory: config.CHROME_PROFILE_DIRECTORY
-  });
-
+function buildChromeArgs(launchProfile, startUrl) {
   const args = [
     `--remote-debugging-address=${config.CHROME_DEBUG_HOST}`,
     `--remote-debugging-port=${config.CHROME_DEBUG_PORT}`,
@@ -61,22 +58,50 @@ export async function ensureChromeCdp({ startUrl = 'about:blank' } = {}) {
     `--user-data-dir=${launchProfile.userDataDir}`
   ];
 
-  if (launchProfile.profileDirectory) args.push(`--profile-directory=${launchProfile.profileDirectory}`);
-  args.push(startUrl);
+  if (launchProfile.profileDirectory) {
+    args.push(`--profile-directory=${launchProfile.profileDirectory}`);
+  }
 
+  args.push(startUrl);
+  return args;
+}
+
+function startChromeProcess(chromePath, args) {
   launchedChromeProcess = spawn(chromePath, args, {
     detached: true,
     stdio: 'ignore'
   });
   launchedChromeProcess.unref();
+}
 
-  const deadline = Date.now() + 15000;
+async function waitForCdp(deadlineMs = 15000) {
+  const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
-    if (await isChromeCdpAvailable()) return;
+    if (await isChromeCdpAvailable()) return true;
     await delay(300);
   }
+  return false;
+}
 
+async function launchChromeForCdp(startUrl) {
+  const chromePath = getChromePath();
+  assertLocalDebugHost();
+
+  const launchProfile = prepareChromeLaunchProfile({
+    userDataDir: config.CHROME_USER_DATA_DIR,
+    profileDirectory: config.CHROME_PROFILE_DIRECTORY
+  });
+
+  startChromeProcess(chromePath, buildChromeArgs(launchProfile, startUrl));
+
+  if (await waitForCdp()) return;
   throw new Error(`Chrome was launched with the dedicated profile at ${launchProfile.userDataDir}, but CDP did not become available at ${config.chromeDebugUrl}. Check whether that dedicated profile is already open or whether the debug port is blocked.`);
+}
+
+export async function ensureChromeCdp({ startUrl = 'about:blank' } = {}) {
+  if (await isChromeCdpAvailable()) return;
+  assertAutoLaunchAllowed();
+  await launchChromeForCdp(startUrl);
 }
 
 export async function getBrowser({ startUrl = 'about:blank' } = {}) {

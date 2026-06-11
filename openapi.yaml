@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Browser LLM Bridge
-  version: 0.15.0
-  description: OpenAI-compatible local REST bridge for routing coding-agent model requests through browser-hosted LLM sessions.
+  version: 0.17.0
+  description: OpenAI-compatible local REST bridge for routing coding-agent model requests through disposable browser-hosted LLM chats.
 servers:
   - url: http://127.0.0.1:11434
 components:
@@ -15,7 +15,7 @@ security:
 paths:
   /healthz:
     get:
-      summary: Health check, configured browser service, and Chrome CDP status
+      summary: Health check, configured browser service, response store, and Chrome CDP status
       security: []
       responses:
         '200':
@@ -28,7 +28,7 @@ paths:
           description: OpenAI-compatible model list
   /v1/responses:
     post:
-      summary: Create a Responses API response through the configured browser service; tools are read from the request tools array
+      summary: Create a Responses API response through a fresh browser chat; tools are read from the request tools array and previous_response_id is reconstructed from the local response store
       requestBody:
         required: true
         content:
@@ -40,7 +40,7 @@ paths:
         '200':
           description: OpenAI-compatible Responses object translated from the browser JSON envelope
         '400':
-          description: Invalid Responses request
+          description: Invalid Responses request, including unknown previous_response_id
   /v1/responses/compact:
     post:
       summary: Compact Responses API context through the configured browser service
@@ -69,7 +69,7 @@ paths:
           description: Chat Completions-compatible object or fake SSE stream translated from the browser JSON envelope
   /admin/reset-browser-session:
     post:
-      summary: Close reusable browser-service sessions tracked by the proxy
+      summary: Reset browser-service adapter state; per-request browser chats are disposable, so this is normally a no-op
       responses:
         '200':
           description: Reset confirmation

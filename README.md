@@ -21,7 +21,7 @@ Local proxy on 127.0.0.1
         |  Serializes the current request into the configured browser service
         v
 Browser-service tab in local Chrome
-(logged-in or anonymous, depending on service/auth mode)
+(logged-in or anonymous, depending on selected service behavior)
         |
         |  JSON envelope: final answer or tool_calls
         v
@@ -37,8 +37,9 @@ Configured by:
 
 ```env
 BROWSER_SERVICE=chatgpt
-SERVICE_BASE_URL=
 ```
+
+The selected service adapter owns its default page URL.
 
 Currently implemented:
 
@@ -75,9 +76,9 @@ This project drives a web UI, not a real model API:
 - The proxy therefore asks the browser service to return a JSON envelope and translates that envelope to OpenAI-compatible objects. If the browser service wraps the JSON in a Markdown fence or adds small prose around it, the adapter extracts the first balanced JSON object and validates that envelope. If no valid envelope can be extracted, the adapter asks the browser service to repair the answer before failing closed.
 - UI selectors can break when the web app changes.
 - `/v1/chat/completions` and `/v1/responses` both support fake SSE streaming by waiting for the browser response and then emitting OpenAI-compatible stream chunks. This satisfies clients that require `stream=true`, but it is not real token-by-token browser streaming.
-- Browser conversation routing supports `per_request` and `per_session`. There is intentionally no global single-chat mode.
-- In `per_session` mode, requests are routed to a session-specific browser chat only when a reliable session key is present. Without such a key, the bridge automatically falls back to `per_request`.
-- Browser requests can run concurrently across different disposable tabs/sessions up to `BROWSER_MAX_PARALLEL_REQUESTS`. Turns inside the same session are serialized.
+- Browser conversation behavior is always per-request: every REST request opens a fresh disposable browser chat. By default the bridge closes that tab after the JSON envelope is parsed; set `BROWSER_CLOSE_TAB_AFTER_RESPONSE=false` for debugging.
+- This avoids hidden browser-chat state, cross-agent contamination, and session-key ambiguity when multiple coding agents run in parallel.
+- Browser requests run concurrently across disposable tabs; the bridge does not add an application-level concurrency queue.
 - Model selection and reasoning effort use whatever is selected in the browser UI unless service-specific UI automation is added later.
 
 Use it only as a local experiment with your own local browser profile. Logged-in use is optional for services that support anonymous access, but logged-in sessions may have different limits/features.
@@ -95,7 +96,8 @@ Use it only as a local experiment with your own local browser profile. Logged-in
 - Chrome CDP attach or optional Chrome launch
 - Dedicated persistent Chrome profile for this proxy
 - Browser-protocol prompt from `system/browser-protocol.md`
-- Disposable per-request browser chats by default, with optional per-session routing when a reliable session key is provided
+- Disposable per-request browser chats only
+- Persisted `/v1/responses` chain reconstruction for clients that use `previous_response_id`
 - Auto-discovered service adapter registry with ChatGPT as the first adapter
 - Dynamic request-local tool injection from OpenAI-compatible `tools` fields
 - Dynamic harness instruction injection from Responses `instructions` and Chat Completions `system`/`developer` messages
@@ -158,7 +160,7 @@ Default dedicated profile path:
 
 The first time, open the configured browser service in that Chrome window. For the current `chatgpt` adapter, anonymous use is allowed by default when ChatGPT offers an anonymous prompt. You may still log in manually if you want to use your account session. Later runs reuse the same dedicated profile.
 
-4. Verify that the browser-service tab shows a usable prompt input. If you set `SERVICE_AUTH_MODE=required`, verify that it is logged in.
+4. Verify that the browser-service tab shows a usable prompt input. If anonymous access is not available for the selected service, log in manually in the dedicated Chrome profile.
 
 To start only the REST server after Chrome is already running, use:
 
@@ -232,14 +234,8 @@ LOCAL_MODEL_ID=browser-llm-bridge
 HOST=127.0.0.1
 PORT=11434
 LOCAL_API_KEY=local-dev-token
-SYSTEM_PROMPT_PATH=system/browser-protocol.md
-SERVICE_BASE_URL=
-SERVICE_AUTH_MODE=optional
-BROWSER_CONVERSATION_MODE=per_request
-BROWSER_SESSION_HEADER=X-Browser-LLM-Session
 BROWSER_CLOSE_TAB_AFTER_RESPONSE=true
-BROWSER_SESSION_IDLE_TTL_SECONDS=1800
-BROWSER_MAX_PARALLEL_REQUESTS=2
+RESPONSE_STORE_DIR=
 CHROME_DEBUG_HOST=127.0.0.1
 CHROME_DEBUG_PORT=9222
 CHROME_AUTO_LAUNCH=false
@@ -250,44 +246,21 @@ BROWSER_ACTION_TIMEOUT_MS=120000
 BROWSER_RESPONSE_STABLE_MS=2500
 BROWSER_MAX_RESPONSE_WAIT_MS=600000
 LOG_FORMAT=dev
-LOG_SESSION_ROUTING=true
 ```
 
-`SERVICE_BASE_URL` may be left empty to use the selected service default. For `BROWSER_SERVICE=chatgpt`, that default is `https://chatgpt.com`.
+Each browser service adapter owns its default page URL. For `BROWSER_SERVICE=chatgpt`, the adapter opens `https://chatgpt.com`. There is intentionally no generic service URL environment variable; future services should expose their own default URL from their adapter file.
 
-`SERVICE_AUTH_MODE` controls whether the adapter requires a logged-in browser session:
+Login is intentionally optional. The bridge waits for a usable prompt input. If the selected service does not expose an anonymous prompt, log in manually in the dedicated Chrome profile. Anonymous browser sessions can have lower limits, fewer model/options, CAPTCHA/interstitial prompts, or different UI behavior depending on the service.
 
-- `optional` allows either an anonymous or logged-in session when the site exposes a usable prompt. This is the default for the current ChatGPT adapter.
-- `required` fails fast if the service appears to be on a login/signup page or no prompt is visible before login.
+The browser protocol path is hardcoded to `system/browser-protocol.md`. Do not put static Codex/Pi tools there. The active tool list must come from the current REST request.
 
-Anonymous browser sessions can have lower limits, fewer model/options, CAPTCHA/interstitial prompts, or different UI behavior depending on the service.
+Browser conversation behavior is intentionally not configurable: the bridge always uses a fresh disposable browser chat per REST request. By default, it closes that tab after the response is parsed. This is less tidy in the ChatGPT sidebar, but it is the most reliable behavior for parallel coding agents and prevents hidden browser-chat memory from becoming a second state store.
 
-`SYSTEM_PROMPT_PATH` is intentionally only the browser protocol. Do not put static Codex/Pi tools there. The active tool list must come from the current REST request.
+`BROWSER_CLOSE_TAB_AFTER_RESPONSE=false` keeps completed request tabs open for debugging. This is useful when checking selector behavior, prompt formatting, JSON extraction, or repair prompts. Use the default `true` during normal agent work to avoid tab buildup.
 
-`BROWSER_CONVERSATION_MODE` controls how browser chats are used:
+Browser request concurrency is intentionally not limited by the bridge. Each incoming request owns its own disposable tab; practical limits come from Chrome, the service UI, and the service account/session behavior.
 
-- `per_request` opens a fresh disposable browser chat for every REST request. This is the default and the safest stateless mode. It avoids cross-agent contamination and works even when the client provides no session id.
-- `per_session` reuses one browser chat per reliable session key. The key can come from the configured `BROWSER_SESSION_HEADER`, from `browser_session_id` / `browser_llm_session` in the JSON body or metadata, or from a known `previous_response_id` produced earlier by this bridge. If no reliable key is found, the bridge automatically falls back to `per_request`.
-
-There is no global single-chat mode. A shared browser chat is unsafe for parallel coding agents because unrelated tool schemas, tool results, and project instructions can contaminate each other.
-
-`BROWSER_CLOSE_TAB_AFTER_RESPONSE=true` closes disposable `per_request` tabs after a valid JSON envelope is parsed. `BROWSER_MAX_PARALLEL_REQUESTS` limits concurrent browser turns across all sessions/tabs.
-
-`LOG_SESSION_ROUTING=true` prints one routing line per model request, plus one browser-action line from the active service adapter. This is the fastest way to debug why `per_session` is behaving like `per_request`. Example fallback log:
-
-```text
-[browser-session] POST /v1/chat/completions configured=per_session effective=per_request source=fallback:no-reliable-session-key fallback=true reason=no-reliable-session-key session_key_hash=... previous_response_id_hash=none previous_response_id_known=n/a model=browser-llm-bridge stream=true
-[browser-session] service=chatgpt action=create_disposable_chat effective=per_request source=fallback:no-reliable-session-key session_key_hash=... active_sessions=0 close_disposable=true
-```
-
-Example successful per-session reuse:
-
-```text
-[browser-session] POST /v1/chat/completions configured=per_session effective=per_session source=header:X-Browser-LLM-Session fallback=false reason=none session_key_hash=8c2f1a12d7bc previous_response_id_hash=none previous_response_id_known=n/a model=browser-llm-bridge stream=true
-[browser-session] service=chatgpt action=reuse_session_chat effective=per_session source=header:X-Browser-LLM-Session session_key_hash=8c2f1a12d7bc active_sessions=1 close_disposable=true
-```
-
-The actual session key is never logged; only a short hash is printed. Set `LOG_SESSION_ROUTING=false` to disable these routing logs.
+`RESPONSE_STORE_DIR` controls the local folder used by `/v1/responses` to persist response-chain records. When a client sends `previous_response_id`, the bridge loads the previous local records and includes them in the next browser prompt so the browser request is still self-contained. Empty means `~/.browser-llm-bridge/responses`.
 
 `CHROME_AUTO_LAUNCH=true` lets the proxy start Chrome when no debug endpoint is available. It uses the same dedicated profile behavior as `npm run start:chrome`. Manual startup is usually clearer because you can see whether the browser-service tab has a usable prompt or needs login.
 
@@ -297,7 +270,7 @@ Dedicated profile behavior:
 - `CHROME_USER_DATA_DIR` empty: launch Chrome from `~/.browser-llm-bridge/chrome-user-data`.
 - `CHROME_PROFILE_DIRECTORY`: profile inside the dedicated user data directory, usually `Default`.
 
-The dedicated profile can be anonymous. Logging in is not forced unless `SERVICE_AUTH_MODE=required`.
+The dedicated profile can be anonymous when the selected service supports anonymous prompting. Logging in is never forced by config; log in manually only when the service requires it or when you want account-specific features.
 
 ## Smoke tests
 
@@ -385,11 +358,28 @@ curl http://127.0.0.1:11434/v1/responses \
   }'
 ```
 
-Reset all reusable browser sessions currently tracked by the proxy:
+Reset browser adapter state. In per-request mode this is normally a no-op because browser chats are disposable:
 
 ```bash
 curl -X POST http://127.0.0.1:11434/admin/reset-browser-session \
   -H "Authorization: Bearer local-dev-token"
+```
+
+## Development checks
+
+Run configuration validation, syntax checks, module import checks, and ESLint together:
+
+```bash
+npm run check
+```
+
+Run only the complexity-oriented ESLint rules:
+
+```bash
+npm run lint
+```
+
+The ESLint configuration treats complexity findings as warnings so the code can still run while highlighting functions that should be refactored next.
 
 ## Codex configuration
 
@@ -405,7 +395,7 @@ sandbox_mode = "workspace-write"
 [model_providers.browser_llm_bridge]
 name = "Browser LLM Bridge"
 base_url = "http://127.0.0.1:11434/v1"
-env_key = "CODEX_PROXY_API_KEY"
+env_key = "LOCAL_API_KEY"
 wire_api = "responses"
 request_max_retries = 1
 stream_max_retries = 0
@@ -417,14 +407,14 @@ Then set the local proxy key before starting Codex:
 Windows PowerShell:
 
 ```powershell
-$env:CODEX_PROXY_API_KEY = "local-dev-token"
+$env:LOCAL_API_KEY = "local-dev-token"
 codex
 ```
 
 macOS/Linux:
 
 ```bash
-export CODEX_PROXY_API_KEY="local-dev-token"
+export LOCAL_API_KEY="local-dev-token"
 codex
 ```
 
@@ -564,24 +554,41 @@ npm run start:chrome
 
 The launcher uses a separate dedicated profile and should not conflict with your normal Chrome windows. If CDP still does not become reachable, close any existing Chrome window using the same dedicated profile, or choose another `CHROME_DEBUG_PORT`.
 
-### `SERVICE_AUTH_MODE=required` login error
+### Prompt input not found / login needed
 
-Open the attached Chrome window, log in to the configured browser service, then retry the request. The login should persist in the dedicated profile. Alternatively, set `SERVICE_AUTH_MODE=optional` to allow anonymous use where supported.
+Open the attached Chrome window and verify that the selected browser service shows a usable prompt input. If anonymous access is not available, log in manually in the dedicated profile and retry the request. The login should persist in the dedicated profile.
 
 ### `Could not find ChatGPT prompt input`
 
 The ChatGPT DOM may have changed, the anonymous prompt may be unavailable, an interstitial may be blocking input, or the dedicated profile may need manual login. Update the ChatGPT adapter selectors in `src/services/chatgpt.js` only if the UI changed. Future browser services should use their own selector module instead of changing the generic server layer.
 
 
-### `per_session` still opens a new ChatGPT chat for every request
+### `/v1/responses` returns `unknown_previous_response_id`
 
-Check the `[browser-session]` log line for `effective=per_request`. If you see `configured=per_session effective=per_request reason=no-reliable-session-key`, the client did not send a reliable session key. The bridge then intentionally falls back to a disposable request chat to avoid cross-agent contamination.
+The bridge is browser-stateless, so `/v1/responses` continuations with `previous_response_id` are reconstructed from the local response store. This error means the referenced response id was not created by this local server, the response-store folder was deleted, or `RESPONSE_STORE_DIR` points to a different location than the one used for the previous request.
 
-A reliable key can be supplied through `X-Browser-LLM-Session`, `browser_session_id`, `browser_llm_session`, `metadata.browser_session_id`, `metadata.browser_llm_session`, `metadata.session_id`, `user`, or a known `previous_response_id` returned earlier by the bridge. Some clients, including certain Pi configurations, may not send custom headers or stable user/session fields; in that case `per_session` cannot be used reliably and the fallback is expected.
+Use `/v1/chat/completions` when the client can send the full `messages[]` history itself. Use `/v1/responses` when the client expects Responses-style continuations; the bridge will persist local response records and rebuild the context from `previous_response_id`.
 
 ### A client expects streaming
 
 `/v1/chat/completions` and `/v1/responses` accept `stream=true` and emit fake SSE after the browser response is complete. This avoids client-side failures in stream-oriented harnesses such as Pi, but it does not provide token-by-token latency.
+
+
+### ESLint still reports `src/session-router.js` warnings
+
+`src/session-router.js` was removed when the bridge was simplified to disposable per-request browser chats. If ESLint still reports warnings from that file, your working tree still contains a stale file from an older version, usually because a zip was extracted over an existing project folder. Delete the stale file or extract this release into a clean directory:
+
+```bash
+rm -f src/session-router.js
+npm run check
+```
+
+On Windows PowerShell:
+
+```powershell
+Remove-Item .\src\session-router.js -ErrorAction SilentlyContinue
+npm run check
+```
 
 ### Browser service did not return a valid JSON envelope
 
@@ -589,4 +596,8 @@ The adapter validates the browser response before returning it to the REST clien
 
 ### Browser service requested an unknown tool
 
-The proxy validates browser-returned tool calls against the current request's `tools` list. This error means the browser service produced a tool call for a tool name that Codex/Pi did not supply in that specific REST request. Reset the browser session or simplify the harness prompt if this happens repeatedly.
+The proxy validates browser-returned tool calls against the current request's `tools` list. This error means the browser service produced a tool call for a tool name that Codex/Pi did not supply in that specific REST request. Simplify the harness prompt or inspect the current request's `tools` array if this happens repeatedly.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE).

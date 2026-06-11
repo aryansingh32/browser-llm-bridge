@@ -2,7 +2,7 @@
 
 ## Project purpose
 
-This project, `browser-llm-bridge`, is a local Node.js proxy that exposes an OpenAI-compatible REST interface for coding-agent harnesses such as Codex or Pi, while using a local browser-hosted LLM web session as the reasoning backend. The session may be logged in or anonymous depending on service support and `SERVICE_AUTH_MODE`.
+This project, `browser-llm-bridge`, is a local Node.js proxy that exposes an OpenAI-compatible REST interface for coding-agent harnesses such as Codex or Pi, while using a local browser-hosted LLM web session as the reasoning backend. Login is optional and handled manually in the dedicated browser profile when a service requires it.
 
 The currently implemented browser service is ChatGPT Web. The project must stay shaped so future browser service adapters, such as DeepSeek Web, can be added without changing the OpenAI-compatible REST surface.
 
@@ -45,8 +45,11 @@ The proxy must never execute coding tools itself. Tool execution remains the res
 8. Preserve harness ownership of state.
    Codex / Pi owns the canonical conversation state, tool definitions, tool-call IDs, and tool-result history. The browser conversation is only a reasoning surface used by the proxy.
 
-9. No global single-chat mode.
-   Browser conversation routing may use disposable `per_request` chats or keyed `per_session` chats. If `per_session` cannot derive a reliable session key, it must automatically fall back to `per_request`. Do not add a shared global browser chat mode for all agents.
+9. Per-request browser chats only.
+   Every REST request must use a fresh disposable browser chat. By default, the tab is closed after the response is parsed; `BROWSER_CLOSE_TAB_AFTER_RESPONSE=false` may keep tabs open only for debugging. Do not add global single-chat mode, keyed per-session browser routing, browser-session headers, or hash-based browser-context caching. The harness and, for Responses continuations, the local response store are the only state sources.
+
+10. Keep Responses robust without browser state.
+   `/v1/responses` must support `previous_response_id` by loading prior local response records from the response store and serializing that chain into the next per-request browser prompt. `/v1/chat/completions` may remain stateless because clients normally send the full `messages[]` history.
 
 ## Important files
 
@@ -56,8 +59,8 @@ src/prompt-builder.js         Serializes incoming requests into browser-service 
 src/tools.js                  Normalizes and validates request-local tool definitions
 src/envelope.js               Parses browser JSON envelopes and maps them to API responses
 src/streaming.js              Fake SSE streaming for Chat Completions and Responses clients such as Pi
-src/session-router.js         Derives reliable browser session keys and falls back to per-request mode
-src/services/chatgpt.js       ChatGPT-specific service adapter and browser driver, including optional/required auth handling
+src/response-store.js         Persists `/v1/responses` records so `previous_response_id` can be reconstructed
+src/services/chatgpt.js       ChatGPT-specific service adapter and browser driver, including prompt/login handling
 src/chrome.js                 Connects to Chrome DevTools Protocol and optionally launches Chrome
 src/chrome-profile.js         Resolves the dedicated Chrome profile path
 src/chrome-paths.js           Detects Chrome/Chromium/Edge executable paths
@@ -85,7 +88,7 @@ Expected loop:
 7. The proxy returns OpenAI-compatible tool calls to Codex / Pi.
 8. Codex / Pi executes the tools locally.
 9. Codex / Pi sends a new REST request containing the tool result.
-10. The proxy routes the updated state/tool result to a keyed browser-service session only when a reliable session key is present. Otherwise it uses a fresh disposable per-request chat.
+10. For `/v1/chat/completions`, the client-provided `messages[]` must contain the full relevant state. For `/v1/responses`, the proxy resolves `previous_response_id` from the local response store and serializes the reconstructed chain into a fresh disposable browser chat.
 11. The browser service produces the final answer or another tool call.
 ```
 
@@ -103,9 +106,9 @@ When adding another service:
 2. Export `service`, `health()`, `resetSession()`, and `sendPrompt()`.
 3. Do not edit a central catalog; `src/services/index.js` auto-discovers adapter files.
 4. Keep REST routes, prompt envelope rules, and tool normalization generic.
-5. Keep service-specific UI selectors, optional/required auth detection, URL assumptions, and DOM behavior out of `src/server.js`.
+5. Keep service-specific UI selectors, prompt/login detection, URL assumptions, and DOM behavior out of `src/server.js`.
 
-Do not use service-specific variable names for generic features. Prefer `BROWSER_SERVICE`, `SERVICE_BASE_URL`, `SERVICE_AUTH_MODE`, and “browser service” over ChatGPT-specific terms in shared modules.
+Do not use service-specific variable names for generic features. Prefer `BROWSER_SERVICE` and “browser service” over ChatGPT-specific terms in shared modules. Do not add generic service URL/auth env variables; each service adapter owns its default page URL and login remains optional.
 
 ## Tool handling expectations
 
@@ -157,22 +160,26 @@ Model and reasoning effort currently use whatever is selected in the attached br
 ## Safety and security constraints
 
 - Do not log full prompts by default; they may contain source code, secrets, or tool outputs.
-- Session-routing logs may include configured/effective mode, source, fallback reason, and short hashes of session identifiers. Never log the raw session key/header/body value.
+- Keep request logging minimal by default. Do not add detailed browser-routing diagnostics because browser chats are disposable and request logging should remain simple.
 - Do not log browser cookies, authorization headers, local storage, or session data.
 - Keep the dedicated Chrome profile outside the project tree by default.
 - Do not add remote network exposure for the Chrome debug port.
 - Do not implement account-sharing, scraping-at-scale, CAPTCHA bypass, rate-limit bypass, or unattended multi-user service behavior.
 - Prefer explicit local-only configuration defaults.
 
+
+Obsolete files from older designs must not be kept. In particular, `src/session-router.js` is no longer part of the architecture because browser chats are disposable per request. If it appears in a working tree, delete it rather than refactoring it.
+
 ## Development commands
 
 ```bash
 npm install
 npm run check
+npm run lint
 npm run start
 ```
 
-`npm run check` should at least run JavaScript syntax checks. `npm run start` must run `start:chrome` and then `start:server`. The Chrome launcher must remain a cross-platform Node script; do not add OS-specific shell helpers unless they are strictly optional documentation examples. When changing protocol mapping, also run or add smoke tests for:
+`npm run check` runs configuration validation, syntax checks, module import checks, and ESLint; `npm run lint` runs the complexity-oriented ESLint rules directly. `npm run start` must run `start:chrome` and then `start:server`. The Chrome launcher must remain a cross-platform Node script; do not add OS-specific shell helpers unless they are strictly optional documentation examples. When changing protocol mapping, also run or add smoke tests for:
 
 - dynamic tool serialization;
 - dynamic harness system/developer instruction injection;
@@ -183,8 +190,8 @@ npm run start
 - `/v1/chat/completions` mapping;
 - `/v1/chat/completions` and `/v1/responses` fake SSE mapping for `stream=true`;
 - tool-result follow-up request handling;
-- `per_session` routing with a reliable key and automatic fallback to `per_request` when no key is present;
-- `LOG_SESSION_ROUTING` diagnostics for both fallback and successful per-session reuse paths;
+- `/v1/responses` continuation via `previous_response_id` using the local response store;
+- disposable per-request browser chat behavior;
 - service registry/config selection.
 
 ## Coding style

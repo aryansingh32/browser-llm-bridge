@@ -129,15 +129,46 @@ function toolSourceNotice() {
 The available tools are supplied dynamically by the coding-agent harness in the current OpenAI-compatible REST request. They are not hardcoded in this proxy. Ignore any tool names or tool behavior remembered from previous browser turns unless those tools are listed again below.`;
 }
 
-function requestControlFields(body) {
+
+function renderPreviousResponsesChain(chain) {
+  if (!Array.isArray(chain) || chain.length === 0) {
+    return 'No persisted previous Responses state was resolved for this request.';
+  }
+
+  return [
+    'Persisted previous Responses state resolved by previous_response_id:',
+    'This state is provided because each browser chat is disposable. Treat it as prior conversation context supplied by the local bridge, not as browser memory.',
+    stringify(chain.map((record, index) => ({
+      index,
+      response_id: record.id,
+      request: record.request,
+      response: record.response
+    })))
+  ].join('\n');
+}
+
+function valueOrFallback(value, fallback) {
+  return value === undefined || value === null ? fallback : value;
+}
+
+function maxOutputTokens(body = {}) {
+  return valueOrFallback(body.max_output_tokens, valueOrFallback(body.max_tokens, null));
+}
+
+function responseFormat(body = {}) {
+  const textFormat = body.text && typeof body.text === 'object' ? body.text.format : null;
+  return valueOrFallback(body.response_format, textFormat);
+}
+
+function requestControlFields(body = {}) {
   return {
-    tool_choice: body?.tool_choice ?? 'auto',
-    parallel_tool_calls: body?.parallel_tool_calls ?? true,
-    temperature: body?.temperature ?? null,
-    top_p: body?.top_p ?? null,
-    max_output_tokens: body?.max_output_tokens ?? body?.max_tokens ?? null,
-    reasoning: body?.reasoning ?? null,
-    response_format: body?.response_format ?? body?.text?.format ?? null
+    tool_choice: valueOrFallback(body.tool_choice, 'auto'),
+    parallel_tool_calls: valueOrFallback(body.parallel_tool_calls, true),
+    temperature: valueOrFallback(body.temperature, null),
+    top_p: valueOrFallback(body.top_p, null),
+    max_output_tokens: maxOutputTokens(body),
+    reasoning: valueOrFallback(body.reasoning, null),
+    response_format: responseFormat(body)
   };
 }
 
@@ -153,7 +184,7 @@ export async function buildBrowserBootstrapPrompt() {
   ].filter(Boolean).join('\n');
 }
 
-export async function buildResponsesBrowserPrompt(body, browserService) {
+export async function buildResponsesBrowserPrompt(body, browserService, { previousResponseChain = [] } = {}) {
   const browserProtocol = await getBrowserProtocolInstructions();
   const requestId = crypto.randomUUID();
   const tools = normalizeResponsesTools(body);
@@ -179,6 +210,8 @@ export async function buildResponsesBrowserPrompt(body, browserService) {
     `Available tools from the current REST request:\n${stringify(tools)}`,
     '',
     `Conversation/input payload supplied by the harness:\n${stringify(input)}`,
+    '',
+    renderPreviousResponsesChain(previousResponseChain),
     '',
     'Return the next assistant step now, using exactly one JSON envelope.'
   ].filter(Boolean).join('\n');

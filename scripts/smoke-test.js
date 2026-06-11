@@ -27,7 +27,7 @@ function readDotEnv() {
 const envFile = readDotEnv();
 const host = process.env.HOST || envFile.HOST || '127.0.0.1';
 const port = process.env.PORT || envFile.PORT || '11434';
-const token = process.env.CODEX_PROXY_API_KEY || process.env.LOCAL_API_KEY || envFile.LOCAL_API_KEY || 'local-dev-token';
+const token = process.env.LOCAL_API_KEY || envFile.LOCAL_API_KEY || 'local-dev-token';
 const url = `http://${host}:${port}/v1/chat/completions`;
 
 const body = {

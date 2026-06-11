@@ -10,18 +10,20 @@ function writeDone(res) {
   res.end();
 }
 
-export function streamChatCompletion(body, envelope, browserService, res) {
-  const now = Math.floor(Date.now() / 1000);
-  const model = body?.model ?? browserService.localModelId;
-  const id = `chatcmpl_${cryptoRandom()}`;
+function cryptoRandom() {
+  return globalThis.crypto?.randomUUID?.().replaceAll('-', '') ?? `${Date.now()}${Math.random().toString(16).slice(2)}`;
+}
 
+function startSse(res) {
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
+}
 
-  writeSse(res, {
+function chatChunk({ id, now, model, browserService, delta, finishReason = null }) {
+  return {
     id,
     object: 'chat.completion.chunk',
     created: now,
@@ -29,93 +31,67 @@ export function streamChatCompletion(body, envelope, browserService, res) {
     choices: [
       {
         index: 0,
-        delta: { role: 'assistant' },
-        finish_reason: null
+        delta,
+        finish_reason: finishReason
       }
     ],
     system_fingerprint: browserService.backend
+  };
+}
+
+function writeChatChunk(res, context, delta, finishReason = null) {
+  writeSse(res, chatChunk({ ...context, delta, finishReason }));
+}
+
+function chatStreamContext(body, browserService) {
+  return {
+    id: `chatcmpl_${cryptoRandom()}`,
+    now: Math.floor(Date.now() / 1000),
+    model: body?.model ?? browserService.localModelId,
+    browserService
+  };
+}
+
+function toolCallDelta(call, index) {
+  return {
+    tool_calls: [
+      {
+        index,
+        id: call.id,
+        type: 'function',
+        function: {
+          name: call.name,
+          arguments: JSON.stringify(call.arguments ?? {})
+        }
+      }
+    ]
+  };
+}
+
+function streamChatToolCalls(envelope, res, context) {
+  envelope.tool_calls.forEach((call, index) => {
+    writeChatChunk(res, context, toolCallDelta(call, index));
   });
+  writeChatChunk(res, context, {}, 'tool_calls');
+}
+
+function streamChatFinal(envelope, res, context) {
+  const content = envelope.content ?? '';
+  if (content.length > 0) writeChatChunk(res, context, { content });
+  writeChatChunk(res, context, {}, 'stop');
+}
+
+export function streamChatCompletion(body, envelope, browserService, res) {
+  const context = chatStreamContext(body, browserService);
+  startSse(res);
+  writeChatChunk(res, context, { role: 'assistant' });
 
   if (envelope.kind === 'tool_calls') {
-    envelope.tool_calls.forEach((call, index) => {
-      writeSse(res, {
-        id,
-        object: 'chat.completion.chunk',
-        created: now,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              tool_calls: [
-                {
-                  index,
-                  id: call.id,
-                  type: 'function',
-                  function: {
-                    name: call.name,
-                    arguments: JSON.stringify(call.arguments ?? {})
-                  }
-                }
-              ]
-            },
-            finish_reason: null
-          }
-        ],
-        system_fingerprint: browserService.backend
-      });
-    });
-
-    writeSse(res, {
-      id,
-      object: 'chat.completion.chunk',
-      created: now,
-      model,
-      choices: [
-        {
-          index: 0,
-          delta: {},
-          finish_reason: 'tool_calls'
-        }
-      ],
-      system_fingerprint: browserService.backend
-    });
-    writeDone(res);
-    return;
+    streamChatToolCalls(envelope, res, context);
+  } else {
+    streamChatFinal(envelope, res, context);
   }
 
-  const content = envelope.content ?? '';
-  if (content.length > 0) {
-    writeSse(res, {
-      id,
-      object: 'chat.completion.chunk',
-      created: now,
-      model,
-      choices: [
-        {
-          index: 0,
-          delta: { content },
-          finish_reason: null
-        }
-      ],
-      system_fingerprint: browserService.backend
-    });
-  }
-
-  writeSse(res, {
-    id,
-    object: 'chat.completion.chunk',
-    created: now,
-    model,
-    choices: [
-      {
-        index: 0,
-        delta: {},
-        finish_reason: 'stop'
-      }
-    ],
-    system_fingerprint: browserService.backend
-  });
   writeDone(res);
 }
 
@@ -124,88 +100,99 @@ export function streamResponses(body, envelope, browserService, res) {
   streamResponsesObject(response, browserService, res);
 }
 
-export function streamResponsesObject(response, browserService, res) {
-  res.status(200);
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  writeSse(res, response, 'response.created');
-
-  for (const item of response.output ?? []) {
-    writeSse(res, {
-      type: 'response.output_item.added',
-      output_index: 0,
-      item
-    }, 'response.output_item.added');
-
-    if (item.type === 'message') {
-      const content = item.content?.[0] ?? { type: 'output_text', text: '', annotations: [] };
-      writeSse(res, {
-        type: 'response.content_part.added',
-        item_id: item.id,
-        output_index: 0,
-        content_index: 0,
-        part: content
-      }, 'response.content_part.added');
-
-      const text = content.text ?? '';
-      if (text.length > 0) {
-        writeSse(res, {
-          type: 'response.output_text.delta',
-          item_id: item.id,
-          output_index: 0,
-          content_index: 0,
-          delta: text
-        }, 'response.output_text.delta');
-      }
-
-      writeSse(res, {
-        type: 'response.output_text.done',
-        item_id: item.id,
-        output_index: 0,
-        content_index: 0,
-        text
-      }, 'response.output_text.done');
-
-      writeSse(res, {
-        type: 'response.content_part.done',
-        item_id: item.id,
-        output_index: 0,
-        content_index: 0,
-        part: content
-      }, 'response.content_part.done');
-    }
-
-    if (item.type === 'function_call') {
-      const argumentsJson = item.arguments ?? '{}';
-      writeSse(res, {
-        type: 'response.function_call_arguments.delta',
-        item_id: item.id,
-        output_index: 0,
-        delta: argumentsJson
-      }, 'response.function_call_arguments.delta');
-
-      writeSse(res, {
-        type: 'response.function_call_arguments.done',
-        item_id: item.id,
-        output_index: 0,
-        arguments: argumentsJson
-      }, 'response.function_call_arguments.done');
-    }
-
-    writeSse(res, {
-      type: 'response.output_item.done',
-      output_index: 0,
-      item
-    }, 'response.output_item.done');
-  }
-
-  writeSse(res, response, 'response.completed');
-  writeDone(res);
+function responseEvent(type, payload) {
+  return { type, ...payload };
 }
 
-function cryptoRandom() {
-  return globalThis.crypto?.randomUUID?.().replaceAll('-', '') ?? `${Date.now()}${Math.random().toString(16).slice(2)}`;
+function writeResponseEvent(res, type, payload) {
+  writeSse(res, responseEvent(type, payload), type);
+}
+
+function writeOutputItemAdded(res, item) {
+  writeResponseEvent(res, 'response.output_item.added', {
+    output_index: 0,
+    item
+  });
+}
+
+function writeOutputItemDone(res, item) {
+  writeResponseEvent(res, 'response.output_item.done', {
+    output_index: 0,
+    item
+  });
+}
+
+function firstMessageContent(item) {
+  return item.content?.[0] ?? { type: 'output_text', text: '', annotations: [] };
+}
+
+function writeMessagePartAdded(res, item, content) {
+  writeResponseEvent(res, 'response.content_part.added', {
+    item_id: item.id,
+    output_index: 0,
+    content_index: 0,
+    part: content
+  });
+}
+
+function writeTextDelta(res, item, text) {
+  if (text.length === 0) return;
+  writeResponseEvent(res, 'response.output_text.delta', {
+    item_id: item.id,
+    output_index: 0,
+    content_index: 0,
+    delta: text
+  });
+}
+
+function writeMessageDoneEvents(res, item, content, text) {
+  writeResponseEvent(res, 'response.output_text.done', {
+    item_id: item.id,
+    output_index: 0,
+    content_index: 0,
+    text
+  });
+  writeResponseEvent(res, 'response.content_part.done', {
+    item_id: item.id,
+    output_index: 0,
+    content_index: 0,
+    part: content
+  });
+}
+
+function writeMessageEvents(res, item) {
+  const content = firstMessageContent(item);
+  const text = content.text ?? '';
+  writeMessagePartAdded(res, item, content);
+  writeTextDelta(res, item, text);
+  writeMessageDoneEvents(res, item, content, text);
+}
+
+function writeFunctionCallEvents(res, item) {
+  const argumentsJson = item.arguments ?? '{}';
+  writeResponseEvent(res, 'response.function_call_arguments.delta', {
+    item_id: item.id,
+    output_index: 0,
+    delta: argumentsJson
+  });
+  writeResponseEvent(res, 'response.function_call_arguments.done', {
+    item_id: item.id,
+    output_index: 0,
+    arguments: argumentsJson
+  });
+}
+
+function writeOutputItemEvents(res, item) {
+  writeOutputItemAdded(res, item);
+  if (item.type === 'message') writeMessageEvents(res, item);
+  if (item.type === 'function_call') writeFunctionCallEvents(res, item);
+  writeOutputItemDone(res, item);
+}
+
+export function streamResponsesObject(response, _browserService, res) {
+  startSse(res);
+  writeSse(res, response, 'response.created');
+  for (const item of response.output ?? []) writeOutputItemEvents(res, item);
+  writeSse(res, response, 'response.completed');
+  writeDone(res);
 }

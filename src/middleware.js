@@ -16,7 +16,7 @@ export function requireLocalAuth(req, res, next) {
     });
   }
 
-  next();
+  return next();
 }
 
 export function errorHandler(error, _req, res, _next) {
