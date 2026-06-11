@@ -4,7 +4,7 @@
 
 This project, `browser-llm-bridge`, is a local Node.js proxy that exposes an OpenAI-compatible REST interface for coding-agent harnesses such as Codex or Pi, while using a local browser-hosted LLM web session as the reasoning backend. Login is optional and handled manually in the dedicated browser profile when a service requires it.
 
-The currently implemented browser service is ChatGPT Web. The project must stay shaped so future browser service adapters, such as DeepSeek Web, can be added without changing the OpenAI-compatible REST surface.
+The currently implemented browser services are ChatGPT Web and Claude Web. The project must stay shaped so future browser service adapters, such as DeepSeek Web, can be added without changing the OpenAI-compatible REST surface.
 
 The proxy is a protocol bridge only:
 
@@ -25,7 +25,7 @@ The proxy must never execute coding tools itself. Tool execution remains the res
    Do not reintroduce official LLM API upstream modes, API keys, API base URLs, or API fallback logic.
 
 2. Service-adapter architecture.
-   Keep the REST server generic. Service-specific behavior belongs in browser service adapters. ChatGPT is currently the only implemented adapter, but code should not prevent adding future adapters such as DeepSeek Web.
+   Keep the REST server generic. Service-specific behavior belongs in browser service adapters. ChatGPT and Claude are currently implemented adapters, and code should not prevent adding future adapters such as DeepSeek Web.
 
 3. Dynamic tools only.
    Do not hardcode Codex, Pi, shell, file, edit, patch, or workspace tools in the browser protocol prompt. The available tool definitions must come from the incoming OpenAI-compatible REST request, typically `body.tools`.
@@ -60,7 +60,9 @@ src/tools.js                  Normalizes and validates request-local tool defini
 src/envelope.js               Parses browser JSON envelopes and maps them to API responses
 src/streaming.js              Fake SSE streaming for Chat Completions and Responses clients such as Pi
 src/response-store.js         Persists `/v1/responses` records so `previous_response_id` can be reconstructed
-src/services/chatgpt.js       ChatGPT-specific service adapter and browser driver, including prompt/login handling
+src/services/chatgpt.js       ChatGPT-specific service adapter selectors and metadata
+src/services/claude.js        Claude-specific service adapter selectors and metadata
+src/browser-ui-service.js        Shared browser UI driver for service adapters
 src/chrome.js                 Connects to Chrome DevTools Protocol and optionally launches Chrome
 src/chrome-profile.js         Resolves the dedicated Chrome profile path
 src/chrome-paths.js           Detects Chrome/Chromium/Edge executable paths
@@ -98,13 +100,14 @@ Currently implemented:
 
 ```text
 BROWSER_SERVICE=chatgpt
+BROWSER_SERVICE=claude
 ```
 
 When adding another service:
 
 1. Create one new adapter file under `src/services/`, for example `src/services/deepseek.js`.
 2. Export `service`, `health()`, `resetSession()`, and `sendPrompt()`.
-3. Do not edit a central catalog; `src/services/index.js` auto-discovers adapter files.
+3. Do not edit a central catalog; `src/services/index.js` auto-discovers adapter files. Keep shared adapter utilities outside `src/services/`.
 4. Keep REST routes, prompt envelope rules, and tool normalization generic.
 5. Keep service-specific UI selectors, prompt/login detection, URL assumptions, and DOM behavior out of `src/server.js`.
 

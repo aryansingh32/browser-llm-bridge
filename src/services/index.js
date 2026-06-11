@@ -30,7 +30,7 @@ async function loadBrowserServiceAdapters() {
   const files = entries
     .filter((entry) => entry.isFile())
     .map((entry) => entry.name)
-    .filter((name) => name.endsWith('.js') && name !== 'index.js' && !name.startsWith('_'))
+    .filter((name) => name.endsWith('.js') && name !== 'index.js')
     .sort();
 
   const adapters = new Map();
