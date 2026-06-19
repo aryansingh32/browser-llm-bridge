@@ -40,6 +40,7 @@ const EnvSchema = z.object({
   BROWSER_RESPONSE_STABLE_MS: z.coerce.number().int().positive().default(2500),
   BROWSER_MAX_RESPONSE_WAIT_MS: z.coerce.number().int().positive().default(600000),
   BROWSER_CLOSE_TAB_AFTER_RESPONSE: z.preprocess(parseBoolean, z.boolean()).default(true),
+  BROWSER_MAX_CONCURRENCY: z.coerce.number().int().positive().default(1),
   LOG_FORMAT: z.enum(['dev', 'combined', 'tiny', 'none']).default('dev')
 });
 

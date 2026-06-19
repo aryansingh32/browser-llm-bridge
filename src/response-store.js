@@ -127,13 +127,26 @@ function valueOrFallback(value, fallback) {
   return value === undefined || value === null ? fallback : value;
 }
 
+function toolNameFromRequestTool(tool) {
+  if (typeof tool?.function?.name === 'string') return tool.function.name;
+  if (typeof tool?.name === 'string') return tool.name;
+  return null;
+}
+
+function toolNamesForStore(tools) {
+  if (!Array.isArray(tools)) return [];
+  return tools
+    .map(toolNameFromRequestTool)
+    .filter((name) => typeof name === 'string' && name.trim().length > 0);
+}
+
 function trimRequestForStore(body = {}) {
   return {
     model: valueOrFallback(body.model, null),
     instructions: valueOrFallback(body.instructions, null),
     input: valueOrFallback(body.input, null),
     messages: valueOrFallback(body.messages, null),
-    tools: valueOrFallback(body.tools, []),
+    tool_names: toolNamesForStore(body.tools),
     tool_choice: valueOrFallback(body.tool_choice, 'auto'),
     previous_response_id: valueOrFallback(body.previous_response_id, null),
     metadata: valueOrFallback(body.metadata, null),

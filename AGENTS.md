@@ -46,10 +46,10 @@ The proxy must never execute coding tools itself. Tool execution remains the res
    Codex / Pi owns the canonical conversation state, tool definitions, tool-call IDs, and tool-result history. The browser conversation is only a reasoning surface used by the proxy.
 
 9. Per-request browser chats only.
-   Every REST request must use a fresh disposable browser chat. By default, the tab is closed after the response is parsed; `BROWSER_CLOSE_TAB_AFTER_RESPONSE=false` may keep tabs open only for debugging. Do not add global single-chat mode, keyed per-session browser routing, browser-session headers, or hash-based browser-context caching. The harness and, for Responses continuations, the local response store are the only state sources.
+   Every REST request must use a fresh disposable browser chat. By default, the tab is closed after the response is parsed; `BROWSER_CLOSE_TAB_AFTER_RESPONSE=false` may keep completed disposable tabs open only for debugging and must not enable persistent browser-chat/session reuse. Do not add global single-chat mode, keyed per-session browser routing, browser-session headers, or hash-based browser-context caching. The harness and, for Responses continuations, the local response store are the only state sources. Browser request parallelism must remain bounded by `BROWSER_MAX_CONCURRENCY`.
 
 10. Keep Responses robust without browser state.
-   `/v1/responses` must support `previous_response_id` by loading prior local response records from the response store and serializing that chain into the next per-request browser prompt. `/v1/chat/completions` may remain stateless because clients normally send the full `messages[]` history.
+   `/v1/responses` must support `previous_response_id` by loading prior local response records from the response store and serializing that chain into the next per-request browser prompt. The stored chain must not persist or replay full historical tool schemas; the current request is the only authority for available tools and schemas. `/v1/chat/completions` may remain stateless because clients normally send the full `messages[]` history.
 
 ## Important files
 

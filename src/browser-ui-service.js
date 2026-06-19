@@ -4,6 +4,8 @@ import { getBrowser, isChromeCdpAvailable } from './chrome.js';
 import { isValidEnvelope, parseEnvelope } from './envelope.js';
 
 const defaultMaxRepairAttempts = 2;
+const browserRequestQueue = [];
+let activeBrowserRequests = 0;
 
 export function createBrowserUiServiceAdapter(definition) {
   return {
@@ -18,6 +20,7 @@ async function health(definition) {
     cdp_available: await isChromeCdpAvailable(),
     conversation_mode: 'per_request',
     close_tab_after_response: config.BROWSER_CLOSE_TAB_AFTER_RESPONSE,
+    browser_request_concurrency: browserRequestConcurrencyStatus(),
     supports_anonymous: Boolean(definition.service.supportsAnonymous)
   };
 }
@@ -27,12 +30,63 @@ async function resetSession() {
 }
 
 async function sendPrompt(definition, prompt) {
+  return await withBrowserRequestSlot(() => sendPromptWithBrowserSlot(definition, prompt));
+}
+
+async function sendPromptWithBrowserSlot(definition, prompt) {
   const page = await createChatPage(definition);
   try {
     return await sendPromptOnPage(definition, page, prompt);
   } finally {
     await closePageIfNeeded(page);
   }
+}
+
+async function withBrowserRequestSlot(operation) {
+  const release = await acquireBrowserRequestSlot();
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+}
+
+function browserRequestConcurrencyStatus() {
+  return {
+    max: config.BROWSER_MAX_CONCURRENCY,
+    active: activeBrowserRequests,
+    queued: browserRequestQueue.length
+  };
+}
+
+function acquireBrowserRequestSlot() {
+  if (activeBrowserRequests < config.BROWSER_MAX_CONCURRENCY) {
+    activeBrowserRequests += 1;
+    return Promise.resolve(createBrowserRequestRelease());
+  }
+
+  return new Promise((resolve) => {
+    browserRequestQueue.push(() => {
+      activeBrowserRequests += 1;
+      resolve(createBrowserRequestRelease());
+    });
+  });
+}
+
+function createBrowserRequestRelease() {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseBrowserRequestSlot();
+  };
+}
+
+function releaseBrowserRequestSlot() {
+  activeBrowserRequests = Math.max(0, activeBrowserRequests - 1);
+  const next = browserRequestQueue.shift();
+  if (!next) return;
+  next();
 }
 
 async function closePageIfNeeded(page) {

@@ -30,6 +30,7 @@ console.log({
   localAuthEnabled: Boolean(config.LOCAL_API_KEY),
   browserProtocolPath: config.systemPromptPath,
   browserCloseTabAfterResponse: config.BROWSER_CLOSE_TAB_AFTER_RESPONSE,
+  browserMaxConcurrency: config.BROWSER_MAX_CONCURRENCY,
   browserProtocolChars: browserProtocol.length,
   chromeCdpAvailable: await isChromeCdpAvailable()
 });

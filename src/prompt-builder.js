@@ -129,6 +129,41 @@ function toolSourceNotice() {
 The available tools are supplied dynamically by the coding-agent harness in the current OpenAI-compatible REST request. They are not hardcoded in this proxy. Ignore any tool names or tool behavior remembered from previous browser turns unless those tools are listed again below.`;
 }
 
+function requestTraceNotice(requestId) {
+  return `Request trace id: ${requestId}`;
+}
+
+function minimalPreviousRequestForPrompt(request = {}) {
+  return {
+    previous_response_id: valueOrFallback(request.previous_response_id, null),
+    instructions: valueOrFallback(request.instructions, null),
+    input: valueOrFallback(request.input, null),
+    messages: valueOrFallback(request.messages, null),
+    tool_names: valueOrFallback(request.tool_names, []),
+    tool_choice: valueOrFallback(request.tool_choice, 'auto'),
+    reasoning: valueOrFallback(request.reasoning, null),
+    max_output_tokens: valueOrFallback(request.max_output_tokens, valueOrFallback(request.max_tokens, null))
+  };
+}
+
+function minimalPreviousResponseForPrompt(response = {}) {
+  return {
+    id: valueOrFallback(response.id, null),
+    output: valueOrFallback(response.output, []),
+    output_text: valueOrFallback(response.output_text, ''),
+    previous_response_id: valueOrFallback(response.previous_response_id, null)
+  };
+}
+
+function minimalPreviousRecordForPrompt(record, index) {
+  return {
+    index,
+    response_id: record.id,
+    request: minimalPreviousRequestForPrompt(record.request),
+    response: minimalPreviousResponseForPrompt(record.response)
+  };
+}
+
 
 function renderPreviousResponsesChain(chain) {
   if (!Array.isArray(chain) || chain.length === 0) {
@@ -138,12 +173,7 @@ function renderPreviousResponsesChain(chain) {
   return [
     'Persisted previous Responses state resolved by previous_response_id:',
     'This state is provided because each browser chat is disposable. Treat it as prior conversation context supplied by the local bridge, not as browser memory.',
-    stringify(chain.map((record, index) => ({
-      index,
-      response_id: record.id,
-      request: record.request,
-      response: record.response
-    })))
+    stringify(chain.map(minimalPreviousRecordForPrompt))
   ].join('\n');
 }
 
@@ -192,8 +222,6 @@ export async function buildResponsesBrowserPrompt(body, browserService, { previo
   const harnessInstructions = extractResponsesHarnessInstructions(body, input);
 
   return [
-    `Request id: ${requestId}`,
-    '',
     browserProtocol,
     '',
     responseFormatInstructions(),
@@ -213,6 +241,8 @@ export async function buildResponsesBrowserPrompt(body, browserService, { previo
     '',
     renderPreviousResponsesChain(previousResponseChain),
     '',
+    requestTraceNotice(requestId),
+    '',
     'Return the next assistant step now, using exactly one JSON envelope.'
   ].filter(Boolean).join('\n');
 }
@@ -225,8 +255,6 @@ export async function buildChatCompletionsBrowserPrompt(body, browserService) {
   const harnessInstructions = extractChatHarnessInstructions(messages);
 
   return [
-    `Request id: ${requestId}`,
-    '',
     browserProtocol,
     '',
     responseFormatInstructions(),
@@ -245,6 +273,8 @@ export async function buildChatCompletionsBrowserPrompt(body, browserService) {
     `Available tools from the current REST request:\n${stringify(tools)}`,
     '',
     `Conversation/messages payload supplied by the harness:\n${stringify(messages)}`,
+    '',
+    requestTraceNotice(requestId),
     '',
     'Return the next assistant step now, using exactly one JSON envelope.'
   ].filter(Boolean).join('\n');

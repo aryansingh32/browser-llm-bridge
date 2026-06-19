@@ -114,6 +114,7 @@ Common values:
 BROWSER_SERVICE=chatgpt
 LOCAL_API_KEY=local-dev-token
 BROWSER_CLOSE_TAB_AFTER_RESPONSE=true
+BROWSER_MAX_CONCURRENCY=1
 ```
 
 Use Claude instead:
@@ -127,6 +128,16 @@ Keep browser tabs open for debugging:
 ```env
 BROWSER_CLOSE_TAB_AFTER_RESPONSE=false
 ```
+
+This is a debug-only switch. It keeps completed disposable tabs visible, but it does not enable persistent browser-chat/session reuse.
+
+Allow more parallel browser requests only when the selected web service is stable with concurrent tabs:
+
+```env
+BROWSER_MAX_CONCURRENCY=2
+```
+
+The default is `1`, which queues browser requests and is safer for browser LLM UIs that may throttle, rate-limit, or behave inconsistently under parallel generations.
 
 ## Codex configuration
 
@@ -258,14 +269,19 @@ Streaming is simulated after the browser response is complete. Browser web UIs d
 
 Every REST request uses a fresh disposable browser chat.
 
-This avoids cross-agent contamination and makes parallel requests safer:
+This avoids cross-agent contamination and makes parallel requests safer. Actual browser-level parallelism is controlled by `BROWSER_MAX_CONCURRENCY`:
 
 ```text
+BROWSER_MAX_CONCURRENCY=1
+Agent A request -> browser tab A -> response A -> close tab A
+Agent B request -> queued -> browser tab B -> response B -> close tab B
+
+BROWSER_MAX_CONCURRENCY=2
 Agent A request -> browser tab A -> response A -> close tab A
 Agent B request -> browser tab B -> response B -> close tab B
 ```
 
-For `/v1/responses`, `previous_response_id` is handled through the local response store, not through persistent browser chat state.
+For `/v1/responses`, `previous_response_id` is handled through the local response store, not through persistent browser chat state. Stored continuation records intentionally keep only minimal tool metadata such as tool names, not full historical tool schemas. The current request remains the authority for available tools and schemas.
 
 ## Development
 

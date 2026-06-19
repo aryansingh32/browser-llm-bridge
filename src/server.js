@@ -124,6 +124,7 @@ export function startServer() {
     console.log(`browser-llm-bridge listening on http://${config.HOST}:${config.PORT}`);
     console.log(`local model: ${browserService.localModelId} -> ${browserService.displayName} browser backend at ${browserService.baseUrl}`);
     console.log(`Chrome CDP endpoint: ${config.chromeDebugUrl}`);
+    console.log(`browser max concurrency: ${config.BROWSER_MAX_CONCURRENCY}`);
   });
 }
 
