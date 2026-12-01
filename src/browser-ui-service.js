@@ -2,16 +2,33 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { config } from './config.js';
 import { getBrowser, isChromeCdpAvailable } from './chrome.js';
 import { isValidEnvelope, parseEnvelope } from './envelope.js';
+import {
+  buildAttachmentNote,
+  buildJsonRepairPrompt,
+  extractAttachmentToolSummary,
+  inspectPageBlockOnMissingInput,
+  inspectPageErrorState,
+  nonRetryableBrowserError,
+  retryableBrowserError,
+  wrapTransientActionError
+} from './browser-ui-recovery.js';
+import {
+  firstVisibleLocator,
+  readAssistantMessage,
+  throwBlockedOrNotFound,
+  waitForAssistantResponse,
+  waitForPromptInput
+} from './browser-ui-wait.js';
 
-const defaultMaxRepairAttempts = 2;
 const browserRequestQueue = [];
 let activeBrowserRequests = 0;
+let attachmentSeq = 0;
 
 export function createBrowserUiServiceAdapter(definition) {
   return {
     health: () => health(definition),
     resetSession,
-    sendPrompt: (prompt) => sendPrompt(definition, prompt)
+    sendPrompt: (prompt, options) => sendPrompt(definition, prompt, options)
   };
 }
 
@@ -29,22 +46,71 @@ async function resetSession() {
   return { ok: true, mode: 'per_request' };
 }
 
-async function sendPrompt(definition, prompt) {
-  return await withBrowserRequestSlot(() => sendPromptWithBrowserSlot(definition, prompt));
+async function sendPrompt(definition, prompt, options = {}) {
+  const { signal, metrics } = options;
+  const queuedAt = performance.now();
+  return withBrowserRequestSlot(() => {
+    if (metrics) metrics.browser_queue_ms = Math.round(performance.now() - queuedAt);
+    return sendPromptWithBrowserSlot(definition, prompt, options);
+  }, signal);
 }
 
-async function sendPromptWithBrowserSlot(definition, prompt) {
-  const page = await createChatPage(definition);
+function shouldRetryOnFreshPage(attempt, error, signal) {
+  return attempt === 0 && Boolean(error?.retryableOnFreshPage) && !signal?.aborted;
+}
+
+function recordFreshPageRetry(metrics, error) {
+  if (!metrics) return;
+  metrics.fresh_page_retries = (metrics.fresh_page_retries ?? 0) + 1;
+  metrics.retry_reasons = [...(metrics.retry_reasons ?? []), error?.code ?? error?.message ?? 'retryable_error'];
+}
+
+async function sendPromptWithBrowserSlot(definition, prompt, options) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await runSingleBrowserPage(definition, prompt, options);
+    } catch (error) {
+      if (!shouldRetryOnFreshPage(attempt, error, options?.signal)) throw error;
+      recordFreshPageRetry(options?.metrics, error);
+    }
+  }
+  return undefined;
+}
+
+async function navigateToServicePage(definition, page, options) {
   try {
-    return await sendPromptOnPage(definition, page, prompt);
-  } finally {
-    await closePageIfNeeded(page);
+    await page.goto(definition.service.defaultBaseUrl, { waitUntil: 'domcontentloaded' });
+    await page.waitForLoadState?.('load').catch(() => {});
+  } catch (error) {
+    options?.signal?.throwIfAborted();
+    const blocked = await inspectPageBlockOnMissingInput(page, definition);
+    if (blocked?.kind === 'block') {
+      throw nonRetryableBrowserError(blocked.message, blocked.code, blocked.status);
+    }
+    throw wrapTransientActionError(error, `Failed navigating to ${definition.service.displayName}:`, 'browser_navigation_failed');
   }
 }
 
-async function withBrowserRequestSlot(operation) {
-  const release = await acquireBrowserRequestSlot();
+async function runSingleBrowserPage(definition, prompt, options) {
+  const { signal, createPage } = options;
+  const page = await (createPage ?? createChatPage)(definition);
+  const abort = () => void page.close().catch(() => {});
+  signal?.addEventListener('abort', abort, { once: true });
   try {
+    signal?.throwIfAborted();
+    await navigateToServicePage(definition, page, options);
+    return await sendPromptOnPage(definition, page, prompt, options);
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    if (signal?.aborted) await page.close().catch(() => {});
+    else await closePageIfNeeded(page);
+  }
+}
+
+async function withBrowserRequestSlot(operation, signal) {
+  const release = await acquireBrowserRequestSlot(signal);
+  try {
+    signal?.throwIfAborted();
     return await operation();
   } finally {
     release();
@@ -59,17 +125,26 @@ function browserRequestConcurrencyStatus() {
   };
 }
 
-function acquireBrowserRequestSlot() {
+function acquireBrowserRequestSlot(signal) {
+  signal?.throwIfAborted();
   if (activeBrowserRequests < config.BROWSER_MAX_CONCURRENCY) {
     activeBrowserRequests += 1;
     return Promise.resolve(createBrowserRequestRelease());
   }
 
-  return new Promise((resolve) => {
-    browserRequestQueue.push(() => {
+  return new Promise((resolve, reject) => {
+    function start() {
+      signal?.removeEventListener('abort', abort);
       activeBrowserRequests += 1;
       resolve(createBrowserRequestRelease());
-    });
+    }
+    function abort() {
+      const index = browserRequestQueue.indexOf(start);
+      if (index >= 0) browserRequestQueue.splice(index, 1);
+      reject(signal.reason);
+    }
+    browserRequestQueue.push(start);
+    signal?.addEventListener('abort', abort, { once: true });
   });
 }
 
@@ -94,65 +169,96 @@ async function closePageIfNeeded(page) {
   await page.close().catch(() => {});
 }
 
-async function sendPromptOnPage(definition, page, prompt) {
-  const beforeCount = await messageCount(page, definition.selectors.assistant);
-  await fillAndSendPrompt(definition, page, prompt);
-  const raw = await waitForAssistantResponse(definition, page, beforeCount);
-  return await parseOrRepairEnvelope(definition, page, raw);
+async function submitPromptToPage(definition, page, prompt, options) {
+  try {
+    if (definition.promptAttachment && prompt.length > config.BROWSER_PROMPT_ATTACHMENT_THRESHOLD) {
+      await sendPromptAttachment(definition, page, prompt, options);
+    } else {
+      await fillAndSendPrompt(definition, page, prompt);
+    }
+  } catch (error) {
+    throw wrapTransientActionError(error, `Failed submitting prompt to ${definition.service.displayName}:`, 'browser_submit_failed');
+  }
 }
 
-async function parseOrRepairEnvelope(definition, page, raw) {
+async function sendPromptOnPage(definition, page, prompt, options) {
+  await waitForPromptInput(definition, page, options);
+  const { count: beforeCount } = await readAssistantMessage(page, definition.selectors.assistant);
+  const toolSummary = extractAttachmentToolSummary(prompt);
+  await submitPromptToPage(definition, page, prompt, options);
+  const raw = await waitForAssistantResponse(definition, page, beforeCount, options);
+  return await parseOrRepairEnvelope(definition, page, raw, { ...options, toolSummary });
+}
+
+function checkSemanticValidity(envelope, validateEnvelope) {
+  if (!isValidEnvelope(envelope) || !validateEnvelope) return null;
+  try {
+    validateEnvelope(envelope);
+    return null;
+  } catch (error) {
+    if (error.status === 400) throw error;
+    return error;
+  }
+}
+
+function recordRepairMetric(metrics, attempt, reason) {
+  if (!metrics) return;
+  metrics.repair_count = attempt;
+  metrics.repair_reasons = [...(metrics.repair_reasons ?? []), reason];
+}
+
+function repairReason(envelope, semanticError) {
+  return semanticError?.message ?? envelope.parse_error ?? 'invalid envelope shape';
+}
+
+function needsRepair(envelope, semanticError) {
+  return !isValidEnvelope(envelope) || Boolean(semanticError);
+}
+
+export async function runEnvelopeRepairLoop({ raw, maxRepairs = config.BRIDGE_MAX_REPAIR_ATTEMPTS, validateEnvelope, requestRepair, metrics }) {
+  const started = performance.now();
   let currentRaw = raw;
   let envelope = parseEnvelope(currentRaw);
+  let semanticError = checkSemanticValidity(envelope, validateEnvelope);
 
-  for (let attempt = 1; shouldRepair(envelope, attempt); attempt += 1) {
-    currentRaw = await requestJsonRepair(definition, page, { raw: currentRaw, envelope, attempt });
+  for (let attempt = 1; attempt <= maxRepairs && needsRepair(envelope, semanticError); attempt += 1) {
+    const reason = repairReason(envelope, semanticError);
+    recordRepairMetric(metrics, attempt, reason);
+    currentRaw = await requestRepair({ raw: currentRaw, reason, attempt, maxRepairs });
     envelope = parseEnvelope(currentRaw);
+    semanticError = checkSemanticValidity(envelope, validateEnvelope);
   }
 
-  assertValidEnvelope(envelope, currentRaw);
+  if (metrics) metrics.envelope_validation_and_repair_ms = Math.round(performance.now() - started);
+  assertValidEnvelope(envelope, currentRaw, maxRepairs);
+  if (semanticError) throw semanticError;
   return envelope;
 }
 
-function shouldRepair(envelope, attempt) {
-  return attempt <= defaultMaxRepairAttempts && !isValidEnvelope(envelope);
+async function parseOrRepairEnvelope(definition, page, raw, options = {}) {
+  const { metrics, validateEnvelope, toolSummary } = options;
+  return runEnvelopeRepairLoop({
+    raw,
+    validateEnvelope,
+    metrics,
+    requestRepair: repair => requestJsonRepair(definition, page, { ...repair, toolSummary }, options)
+  });
 }
 
-function assertValidEnvelope(envelope, raw) {
+function assertValidEnvelope(envelope, raw, maxRepairs) {
   if (isValidEnvelope(envelope)) return;
-  const error = new Error(`Browser service did not return a valid JSON envelope after ${defaultMaxRepairAttempts} repair attempt(s). Last parse error: ${envelope.parse_error ?? 'invalid envelope shape'}`);
+  const error = new Error(`Browser service did not return a valid JSON envelope after ${maxRepairs} repair attempt(s). Last parse error: ${envelope.parse_error ?? 'invalid envelope shape'}`);
   error.status = 502;
   error.code = 'invalid_browser_json_envelope';
   error.raw_response = raw;
   throw error;
 }
 
-async function requestJsonRepair(definition, page, repair) {
-  const repairPrompt = buildJsonRepairPrompt(repair.raw, repair.envelope, repair.attempt);
-  const beforeCount = await messageCount(page, definition.selectors.assistant);
+async function requestJsonRepair(definition, page, repair, options) {
+  const repairPrompt = buildJsonRepairPrompt(repair);
+  const { count: beforeCount } = await readAssistantMessage(page, definition.selectors.assistant);
   await fillAndSendPrompt(definition, page, repairPrompt);
-  return await waitForAssistantResponse(definition, page, beforeCount);
-}
-
-function buildJsonRepairPrompt(raw, envelope, attempt) {
-  return [
-    `Your previous response was not a valid Browser LLM Bridge JSON envelope. Repair attempt ${attempt} of ${defaultMaxRepairAttempts}.`,
-    '',
-    `Validation error: ${envelope?.parse_error ?? 'invalid envelope shape'}`,
-    '',
-    'Previous response:',
-    String(raw ?? '').slice(0, 12000),
-    '',
-    'Return exactly one valid JSON object and no Markdown fences.',
-    '',
-    'Allowed final answer envelope:',
-    '{"kind":"final","content":"text to return to the coding harness"}',
-    '',
-    'Allowed tool-call envelope:',
-    '{"kind":"tool_calls","tool_calls":[{"id":"call_unique_id","name":"tool_name_from_current_request_tools","arguments":{}}]}',
-    '',
-    'Do not add prose outside the JSON object.'
-  ].join('\n');
+  return await waitForAssistantResponse(definition, page, beforeCount, options);
 }
 
 async function createChatPage(definition) {
@@ -160,8 +266,6 @@ async function createChatPage(definition) {
   const context = browser.contexts()[0] ?? await browser.newContext();
   const page = await context.newPage();
   configurePage(page);
-  await page.goto(definition.service.defaultBaseUrl, { waitUntil: 'domcontentloaded' });
-  await waitForPromptInput(definition, page);
   return page;
 }
 
@@ -170,39 +274,70 @@ function configurePage(page) {
   page.setDefaultNavigationTimeout(config.BROWSER_ACTION_TIMEOUT_MS);
 }
 
-async function waitForPromptInput(definition, page) {
-  const input = await waitForVisibleLocator(page, definition.selectors.prompt);
-  if (input) return input;
-  throw new Error(definition.inputNotFoundMessage);
-}
-
-async function waitForVisibleLocator(page, selectors) {
-  const deadline = Date.now() + config.BROWSER_ACTION_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const locator = await firstVisibleLocator(page, selectors);
-    if (locator) return locator;
-    await delay(500);
-  }
-  return undefined;
-}
-
-async function firstVisibleLocator(page, selectors) {
-  for (const selector of selectors) {
-    const locator = page.locator(selector).last();
-    if (await locator.isVisible().catch(() => false)) return locator;
-  }
-  return undefined;
-}
-
 async function fillAndSendPrompt(definition, page, prompt) {
   const input = await waitForPromptInput(definition, page);
-  await input.click({ timeout: config.BROWSER_ACTION_TIMEOUT_MS });
   await fillPromptText(page, input, prompt);
   await clickSendOrPressEnter(page, definition.selectors.send);
 }
 
+async function waitForAttachmentChip(page, stem, timeout) {
+  const chipPattern = new RegExp(`${stem}.*\\.txt`, 'i');
+  await page.getByText(chipPattern).first().waitFor({ state: 'visible', timeout });
+}
+
+async function uploadAttachmentWithHydrationRetry(definition, page, file, options) {
+  const { fileInput } = definition.promptAttachment;
+  const maxChipMs = Math.min(options?.timeouts?.actionMs ?? config.BROWSER_ACTION_TIMEOUT_MS, 25000);
+  const firstWaitMs = Math.min(maxChipMs, 4000);
+  const inputLocator = page.locator(fileInput).first();
+  await inputLocator.setInputFiles(file);
+  const appeared = await waitForAttachmentChip(page, file.stem, firstWaitMs).then(() => true, () => false);
+  if (appeared) return;
+  const uiError = await inspectPageErrorState(page, definition);
+  if (uiError) throwBlockedOrNotFound(uiError, `Could not send attachment through ${definition.service.displayName}.`);
+  await inputLocator.setInputFiles(file);
+  await waitForAttachmentChip(page, file.stem, maxChipMs);
+}
+
+async function sendPromptAttachment(definition, page, prompt, options = {}) {
+  attachmentSeq += 1;
+  const stem = 'browser-llm-bridge-prompt';
+  const name = `${stem}-${Date.now()}-${attachmentSeq}.txt`;
+  const { send } = definition.promptAttachment;
+  const input = await waitForPromptInput(definition, page, options);
+  try {
+    await uploadAttachmentWithHydrationRetry(definition, page, { name, stem, mimeType: 'text/plain', buffer: Buffer.from(prompt) }, options);
+    await fillPromptText(page, input, buildAttachmentNote(prompt, name));
+    await clickAttachmentSend(page, send, input);
+  } catch (cause) {
+    const uiError = await inspectPageErrorState(page, definition);
+    if (uiError) throwBlockedOrNotFound(uiError, `Could not send attachment through ${definition.service.displayName}.`);
+    throw retryableBrowserError(
+      `Could not send the prompt as a text attachment through ${definition.service.displayName}. Check that file uploads are available in the dedicated browser profile.`,
+      'browser_attachment_failed',
+      { cause }
+    );
+  }
+}
+
+async function clickAttachmentSend(page, sendSelector, input) {
+  const sendLocator = page.locator(sendSelector).first();
+  await sendLocator.click({ timeout: 10000 }).catch(async () => {
+    await input?.focus().catch(() => {});
+    await page.keyboard.press('Enter').catch(() => {});
+  });
+  await delay(300);
+  if (await sendLocator.isVisible().catch(() => false)) {
+    const stillEnabled = await sendLocator.isEnabled().catch(() => false);
+    if (stillEnabled) {
+      await sendLocator.click({ timeout: 5000 }).catch(() => {});
+    }
+  }
+}
+
 async function fillPromptText(page, input, prompt) {
   await input.fill(prompt).catch(async () => {
+    await input.focus();
     await clearActiveInput(page);
     await page.keyboard.insertText(prompt);
   });
@@ -220,86 +355,4 @@ async function clickSendOrPressEnter(page, selectors) {
     return;
   }
   await page.keyboard.press('Enter');
-}
-
-async function messageCount(page, selectors) {
-  return page.evaluate((localSelectors) => {
-    for (const selector of localSelectors) {
-      const nodes = Array.from(document.querySelectorAll(selector));
-      if (nodes.length > 0) return nodes.length;
-    }
-    return 0;
-  }, selectors).catch(() => 0);
-}
-
-async function lastMessageText(page, selectors) {
-  return page.evaluate((localSelectors) => {
-    for (const selector of localSelectors) {
-      const nodes = Array.from(document.querySelectorAll(selector));
-      if (nodes.length > 0) return nodes.at(-1).innerText || nodes.at(-1).textContent || '';
-    }
-    return '';
-  }, selectors).catch(() => '');
-}
-
-async function anyStopButtonVisible(page, selectors) {
-  for (const selector of selectors) {
-    if (await page.locator(selector).first().isVisible().catch(() => false)) return true;
-  }
-  return false;
-}
-
-function initialWaitState() {
-  return {
-    lastText: '',
-    lastChangedAt: Date.now(),
-    sawNewAssistant: false
-  };
-}
-
-async function readAssistantPoll(definition, page, beforeCount) {
-  const count = await messageCount(page, definition.selectors.assistant);
-  return {
-    hasNewText: count > beforeCount,
-    text: await lastMessageText(page, definition.selectors.assistant),
-    stopVisible: await anyStopButtonVisible(page, definition.selectors.stop)
-  };
-}
-
-function updateWaitState(state, poll) {
-  if (!poll.hasNewText || !poll.text.trim()) return state;
-  if (poll.text === state.lastText) return { ...state, sawNewAssistant: true };
-  return changedWaitState(poll.text);
-}
-
-function changedWaitState(text) {
-  return {
-    lastText: text,
-    lastChangedAt: Date.now(),
-    sawNewAssistant: true
-  };
-}
-
-function responseIsReady(state, poll) {
-  const stableMs = Date.now() - state.lastChangedAt;
-  return Boolean(state.sawNewAssistant
-    && state.lastText.trim()
-    && stableMs >= config.BROWSER_RESPONSE_STABLE_MS
-    && !poll.stopVisible);
-}
-
-async function waitForAssistantResponse(definition, page, beforeCount) {
-  const deadline = Date.now() + config.BROWSER_MAX_RESPONSE_WAIT_MS;
-  let state = initialWaitState();
-
-  while (Date.now() < deadline) {
-    const poll = await readAssistantPoll(definition, page, beforeCount);
-    state = updateWaitState(state, poll);
-
-    if (responseIsReady(state, poll)) return state.lastText.trim();
-    await delay(500);
-  }
-
-  if (state.sawNewAssistant && state.lastText.trim()) return state.lastText.trim();
-  throw new Error(definition.responseTimeoutMessage);
 }

@@ -17,13 +17,21 @@
     "lint": "eslint .",
     "check:config": "node scripts/check-config.js",
     "check:modules": "node scripts/check-modules.js",
-    "check:syntax": "node scripts/check-syntax.js"
+    "check:syntax": "node scripts/check-syntax.js",
+    "codex": "node scripts/run-codex.js",
+    "db:migrate": "node scripts/migrate.js",
+    "test": "node --test test/*.test.js",
+    "benchmark": "node scripts/benchmark.js",
+    "benchmark:long": "node scripts/benchmark-long.js"
   },
   "dependencies": {
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "helmet": "^8.0.0",
     "morgan": "^1.10.0",
+    "pg": "^8.23.1",
     "playwright-core": "^1.49.1",
     "zod": "^3.24.1"
   },

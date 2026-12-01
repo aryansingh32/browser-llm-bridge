@@ -43,7 +43,7 @@ Future services can be added by creating a new adapter under `src/services/`.
 
 ## Requirements
 
-* Node.js 22+
+* Node.js 20+ (Node 22+ recommended)
 * Chrome, Chromium, or Edge
 * A local browser profile dedicated to this bridge
 * A coding-agent client that can call an OpenAI-compatible endpoint
@@ -106,7 +106,7 @@ The selected web UI settings are reused by subsequent bridge requests because al
 
 ## Configuration
 
-Default configuration is in `.env`.
+Defaults are defined in [src/config.js](./src/config.js) and can be overridden in `.env` or `.env.local` (see [`.env.example`](./.env.example)).
 
 Common values:
 
@@ -140,6 +140,22 @@ BROWSER_MAX_CONCURRENCY=2
 The default is `1`, which queues browser requests and is safer for browser LLM UIs that may throttle, rate-limit, or behave inconsistently under parallel generations.
 
 ## Codex configuration
+
+From the bridge checkout, run this to start the dedicated Chrome profile, start the local server, and open Codex in this project:
+
+```bash
+npm run codex
+```
+
+The launcher uses the model, port, and local token from `.env` and passes the provider settings to that Codex process. It reuses a matching running bridge and stops the server it started when Codex exits. The dedicated Chrome profile remains available for manual sign-in and subsequent runs. Codex must be on `PATH`. On Windows, use a native `codex.exe` on `PATH`.
+
+To open Codex in a different project, pass its working directory to Codex:
+
+```bash
+npm run codex -- -C /path/to/project
+```
+
+### Manual setup
 
 A sample Codex provider config is available at:
 
@@ -258,12 +274,19 @@ POST /v1/chat/completions
 POST /v1/responses
 POST /v1/responses/compact
 GET  /api/tags
+GET  /admin/metrics
 POST /admin/reset-browser-session
 ```
 
 Both `/v1/chat/completions` and `/v1/responses` support non-streaming and fake SSE streaming responses.
 
-Streaming is simulated after the browser response is complete. Browser web UIs do not provide real API token streaming.
+The bridge emits SSE after the browser response is complete. For `/v1/responses`, the `response.created` and `response.completed` events carry a nested `response` object, and output events include each item’s zero-based index.
+
+Browser prompts use compact JSON. Active system and developer instructions remain intact while exact duplicate instructions across turns are deduplicated, superseded/oversized historical tool outputs are compacted cleanly, and current tool schemas and recent tool results are sent in full. Transient browser UI failures (silent non-responses within `BROWSER_NO_RESPONSE_TIMEOUT_MS`, empty containers within `BROWSER_EMPTY_RESPONSE_TIMEOUT_MS`, stalled streams within `BROWSER_STREAM_STALL_MS`, network drops, and retryable error alerts) recover in-page or via one fresh disposable tab, while CAPTCHA/human-verification (`503`), rate-limit (`429`), and login-required (`502`) blocks fail closed without bypassing or retrying. When the browser reply still does not stabilize before `BROWSER_MAX_RESPONSE_WAIT_MS` across its retry budget, the bridge returns HTTP 504.
+
+On ChatGPT Web, prompts longer than `BROWSER_PROMPT_ATTACHMENT_THRESHOLD` characters (default `12000`) are sent as an in-memory `.txt` attachment. The configured ChatGPT profile must have file uploads available. If the upload cannot be sent, the bridge returns an error so Codex can retry after the profile or service issue is resolved. Claude Web currently uses inline prompts.
+
+For research workflows, use a search tool supplied as a function by your harness if one is configured. The bridge does not implement Codex’s hosted web search or forward image inputs as browser attachments.
 
 ## Runtime model
 
@@ -329,3 +352,25 @@ This project is intended for local personal use.
 ## License
 
 MIT. See [`LICENSE`](./LICENSE).
+
+## Local PostgreSQL sessions
+
+The default file-backed mode needs no database. To enable durable sessions, set `BRIDGE_POSTGRES_PASSWORD` and `BRIDGE_DATABASE_URL` in the ignored `.env.local` using [.env.example](.env.example). Use a URL-encoded password in the connection URL. Keep the bridge on loopback and set `LOCAL_API_KEY` for local authentication.
+
+```bash
+npm install
+docker compose --env-file .env.local up -d --wait
+npm run db:migrate
+npm run codex
+```
+
+If an older server is already running, stop it before launching with the new state configuration. File records remain available in file mode. PostgreSQL mode starts a separate history.
+
+The bridge returns `X-Bridge-Session-Id` in PostgreSQL mode. Clients may send it on later requests, use `previous_response_id` for Responses continuation, or supply matching Codex thread metadata. Explicit clients can namespace sessions with `X-Bridge-Project` and `X-Bridge-Agent`. Send the same scope headers on continuations and session administration. See the [architecture and audit](docs/stateful-architecture.md) for the administrative endpoints, retry behavior, context optimization, repository indexing, dynamic skills, and test commands.
+
+### Context optimization, skills, and telemetry
+
+* **Adaptive context engine:** Deduplicates repeated system/developer instructions across turns, supersedes repeated identical tool calls, replaces oversized older tool outputs with digests (persisting original blobs in PostgreSQL `bridge_blobs` when PostgreSQL is enabled), compacts middle turns when exceeding `Math.min(BRIDGE_CONTEXT_SOFT_BUDGET_TOKENS, pctLimit)` (set `BRIDGE_CONTEXT_SOFT_BUDGET_TOKENS=0` to disable the fixed cap), and preserves original objectives and 100% of pending tool calls.
+* **Tool & envelope reliability:** Uses cached Ajv validators and runs semantic schema/tool-name/call-ID validation inside the browser repair loop before failing closed.
+* **Dynamic skills & stale-aware project memory:** Selects relevant concise skills automatically (`BRIDGE_AUTO_SKILLS=true`) within a bounded character budget, extracts error/solution signals across turns (`BRIDGE_AUTO_MEMORY=true`), indexes project files via `/admin/state/projects/index`, and invalidates stale memories on file modification.
+* **Session lifecycle & monitoring:** Supports `/new`, `/clear`, `/compact` standalone commands or `X-Bridge-Command`, session listing/branching/resuming under `/admin/state/sessions`, and gateway latency/savings/RAM telemetry via `GET /admin/metrics` and `GET /admin/state/metrics`.

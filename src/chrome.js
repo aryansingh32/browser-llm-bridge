@@ -99,28 +99,45 @@ async function launchChromeForCdp(startUrl) {
 }
 
 export async function ensureChromeCdp({ startUrl = 'about:blank' } = {}) {
+  assertLocalDebugHost();
   if (await isChromeCdpAvailable()) return;
   assertAutoLaunchAllowed();
   await launchChromeForCdp(startUrl);
 }
 
 export async function getBrowser({ startUrl = 'about:blank' } = {}) {
+  const current = browserPromise;
+  if (current) {
+    const existing = await current.catch(() => null);
+    if (existing?.isConnected()) return existing;
+    if (browserPromise === current) browserPromise = undefined;
+  }
   if (!browserPromise) {
-    browserPromise = (async () => {
+    const pending = (async () => {
       await ensureChromeCdp({ startUrl });
-      return chromium.connectOverCDP(config.chromeDebugUrl, {
+      const browser = await chromium.connectOverCDP(config.chromeDebugUrl, {
         timeout: config.BROWSER_ACTION_TIMEOUT_MS
       });
+      browser.once('disconnected', () => {
+        if (browserPromise === pending) browserPromise = undefined;
+      });
+      return browser;
     })();
+    browserPromise = pending;
   }
   return browserPromise;
 }
 
 export async function disconnectBrowser() {
-  if (!browserPromise) return;
-  const browser = await browserPromise;
-  await browser.close();
+  const current = browserPromise;
   browserPromise = undefined;
+  if (!current) return;
+  try {
+    const browser = await current;
+    await browser?.close();
+  } catch {
+    // ignore shutdown or failed-connect errors
+  }
 }
 
 process.on('exit', () => {

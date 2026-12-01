@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Browser LLM Bridge
-  version: 0.17.0
+  version: 0.20.6
   description: OpenAI-compatible local REST bridge for routing coding-agent model requests through disposable browser-hosted LLM chats.
 servers:
   - url: http://127.0.0.1:11434
@@ -10,6 +10,53 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+  parameters:
+    SessionId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    TurnId:
+      name: turnId
+      in: path
+      required: true
+      schema:
+        type: string
+    ArtifactKind:
+      name: kind
+      in: path
+      required: true
+      schema:
+        type: string
+    ArtifactKey:
+      name: key
+      in: path
+      required: true
+      schema:
+        type: string
+    BlobPrefix:
+      name: prefix
+      in: path
+      required: true
+      schema:
+        type: string
+    SkillId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    Unauthorized:
+      description: Missing or invalid local bearer token
+    BadRequest:
+      description: Invalid request parameters or payload
+    NotFound:
+      description: Scoped resource not found
+    StateDisabled:
+      description: PostgreSQL state is disabled or unavailable
 security:
   - bearerAuth: []
 paths:
@@ -19,7 +66,9 @@ paths:
       security: []
       responses:
         '200':
-          description: Proxy, service, and browser status
+          description: Proxy, service, browser, and local state status
+        '503':
+          description: PostgreSQL unavailable or migrations missing
   /v1/models:
     get:
       summary: List exposed local model aliases
@@ -38,12 +87,33 @@ paths:
               additionalProperties: true
       responses:
         '200':
-          description: OpenAI-compatible Responses object translated from the browser JSON envelope
+          description: OpenAI-compatible Responses object or SSE stream translated from the browser JSON envelope
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
         '400':
           description: Invalid Responses request, including unknown previous_response_id
+        '401':
+          description: Missing or invalid local bearer token
+        '409':
+          description: Session ownership, idempotency, or pending tool continuation conflict
+        '413':
+          description: Configured context or continuation limit exceeded
+        '429':
+          description: Browser service reported a rate limit
+        '502':
+          description: Browser service UI/navigation/attachment error or unrepairable JSON envelope
+        '503':
+          description: PostgreSQL unavailable when enabled, or human verification challenge required
+        '504':
+          description: Browser reply did not stabilize before the configured deadline
   /v1/responses/compact:
     post:
-      summary: Compact Responses API context through the configured browser service
+      summary: Create a lossless Responses compaction checkpoint
       requestBody:
         required: true
         content:
@@ -53,7 +123,24 @@ paths:
               additionalProperties: true
       responses:
         '200':
-          description: OpenAI-compatible Responses object containing compacted context
+          description: response.compaction object or SSE stream containing the preserved output window
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Invalid compaction request or continuation chain
+        '401':
+          description: Missing or invalid local bearer token
+        '409':
+          description: Session ownership or continuation conflict
+        '413':
+          description: Configured continuation limit exceeded
+        '503':
+          description: PostgreSQL unavailable when enabled
   /v1/chat/completions:
     post:
       summary: Create a Chat Completions-compatible response through the configured browser service; tools are read from the request tools array
@@ -67,6 +154,320 @@ paths:
       responses:
         '200':
           description: Chat Completions-compatible object or fake SSE stream translated from the browser JSON envelope
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Invalid Chat Completions request or tool schema definition
+        '401':
+          description: Missing or invalid local bearer token
+        '409':
+          description: Session ownership or idempotency conflict
+        '413':
+          description: Configured context limit exceeded
+        '429':
+          description: Browser service reported a rate limit
+        '502':
+          description: Browser service UI/navigation/attachment error or unrepairable JSON envelope
+        '503':
+          description: PostgreSQL unavailable when enabled, or human verification challenge required
+        '504':
+          description: Browser reply did not stabilize before the configured deadline
+  /admin/state/sessions:
+    get:
+      summary: List local PostgreSQL-backed sessions in the current project/agent scope
+      responses:
+        '200':
+          description: Session summaries and turn counts
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+    post:
+      summary: Create a local PostgreSQL-backed bridge session
+      responses:
+        '201':
+          description: Local session ID
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/branch:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      summary: Branch an existing session from a turn into an independent session
+      responses:
+        '201':
+          description: Branched session details and head response ID
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/resume:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      summary: Recover last confirmed session state and pending tool calls
+      responses:
+        '200':
+          description: Resumable turn state and pending calls
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/clear:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      summary: Clear active conversation turns while optionally preserving project memories
+      responses:
+        '204':
+          description: Cleared
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      summary: Inspect session metadata and recent turn metrics
+      responses:
+        '200':
+          description: Session record and turns
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+    delete:
+      summary: Delete a session and its dependent records
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/reset:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      summary: Reset all turns, attempts, and artifacts for a session
+      responses:
+        '204':
+          description: Reset
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/turns/{turnId}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - $ref: '#/components/parameters/TurnId'
+    get:
+      summary: Recover a recorded turn request and response
+      responses:
+        '200':
+          description: Turn payload
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/attempts:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      summary: List recent attempt telemetry for a session
+      responses:
+        '200':
+          description: Attempt records
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/artifacts:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      summary: List checkpoints, memories, and snapshots for a session
+      responses:
+        '200':
+          description: Artifact list
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/sessions/{id}/artifacts/{kind}/{key}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - $ref: '#/components/parameters/ArtifactKind'
+      - $ref: '#/components/parameters/ArtifactKey'
+    put:
+      summary: Store a source-hashed memory or snapshot artifact
+      responses:
+        '204':
+          description: Stored
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+    delete:
+      summary: Remove an artifact
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/blobs/{prefix}:
+    parameters:
+      - $ref: '#/components/parameters/BlobPrefix'
+    get:
+      summary: Recover a content-addressed archived blob by hex prefix
+      responses:
+        '200':
+          description: Archived blob record
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/projects/index:
+    post:
+      summary: Incrementally index a local repository directory into stale-aware project memory
+      responses:
+        '200':
+          description: Indexed, updated, unchanged, and invalidated counts
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/projects/files:
+    get:
+      summary: List indexed repository files in the current scope
+      responses:
+        '200':
+          description: Indexed files
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/projects/memories:
+    get:
+      summary: List project-scoped memories in the current scope
+      responses:
+        '200':
+          description: Project memories
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/projects/memories/{kind}/{key}:
+    parameters:
+      - $ref: '#/components/parameters/ArtifactKind'
+      - $ref: '#/components/parameters/ArtifactKey'
+    put:
+      summary: Upsert a project-scoped memory
+      responses:
+        '204':
+          description: Stored
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/skills:
+    get:
+      summary: List enabled built-in and scope-isolated custom skills
+      responses:
+        '200':
+          description: Skill list
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/skills/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SkillId'
+    put:
+      summary: Upsert a scope-isolated custom skill
+      responses:
+        '204':
+          description: Stored
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/state/metrics:
+    get:
+      summary: Aggregate gateway latency, context reduction, tool-call, database, and RAM telemetry
+      responses:
+        '200':
+          description: Telemetry snapshot
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
+  /admin/metrics:
+    get:
+      summary: Gateway telemetry summary (works in both file and PostgreSQL mode)
+      responses:
+        '200':
+          description: Telemetry snapshot
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /admin/state/sessions/purge-expired:
+    post:
+      summary: Delete expired sessions and dependent records
+      responses:
+        '200':
+          description: Deleted session count
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/StateDisabled'
   /admin/reset-browser-session:
     post:
       summary: Reset browser-service adapter state; per-request browser chats are disposable, so this is normally a no-op

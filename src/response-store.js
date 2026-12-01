@@ -1,8 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { filtered } from './context-engine.js';
 import { config } from './config.js';
 
-const MAX_CHAIN_DEPTH = 50;
+function maxChainDepth() {
+  return config.BRIDGE_MAX_CHAIN_DEPTH;
+}
 
 function normalizeResponseId(value) {
   if (typeof value !== 'string') return null;
@@ -94,33 +98,46 @@ export async function loadPreviousResponseChain(previousResponseId) {
   const seen = new Set();
   let currentId = startResponseId(previousResponseId);
 
-  for (let depth = 0; currentId && depth < MAX_CHAIN_DEPTH; depth += 1) {
+  for (let depth = 0; currentId && depth < maxChainDepth(); depth += 1) {
     assertNoCycle(seen, currentId);
     seen.add(currentId);
 
     const record = await loadKnownRecord(currentId);
     chain.unshift(record);
+    if (record.endpoint === 'compact' || record.response?.object === 'response.compaction') {
+      currentId = null;
+      break;
+    }
     currentId = previousIdFromRecord(record);
   }
 
+  if (currentId) throw responseStoreError('Continuation exceeds the replay limit. Supply a compacted input explicitly.', 413, 'continuation_limit');
   return chain;
 }
 
-export async function saveResponseRecord({ requestBody, response, envelope }) {
+export async function saveResponseRecord({ requestBody, response, envelope, endpoint = 'responses' }) {
   const responseId = normalizeResponseId(response?.id);
   if (!responseId) return;
 
-  await fs.mkdir(config.responseStoreDir, { recursive: true });
+  await fs.mkdir(config.responseStoreDir, { recursive: true, mode: 0o700 });
 
   const record = {
     id: responseId,
+    endpoint,
     created_at: new Date().toISOString(),
     request: trimRequestForStore(requestBody),
     response: trimResponseForStore(response),
     browser_envelope: trimEnvelopeForStore(envelope)
   };
 
-  await fs.writeFile(recordPath(responseId), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  const target = recordPath(responseId);
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(filtered(record))}\n`, { mode: 0o600, flag: 'wx' });
+    await fs.rename(temporary, target);
+  } finally {
+    await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
 }
 
 function valueOrFallback(value, fallback) {
@@ -149,7 +166,6 @@ function trimRequestForStore(body = {}) {
     tool_names: toolNamesForStore(body.tools),
     tool_choice: valueOrFallback(body.tool_choice, 'auto'),
     previous_response_id: valueOrFallback(body.previous_response_id, null),
-    metadata: valueOrFallback(body.metadata, null),
     reasoning: valueOrFallback(body.reasoning, null),
     temperature: valueOrFallback(body.temperature, null),
     top_p: valueOrFallback(body.top_p, null),

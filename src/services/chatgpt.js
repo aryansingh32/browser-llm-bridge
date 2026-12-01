@@ -15,13 +15,24 @@ export const service = {
 
 const adapter = createBrowserUiServiceAdapter({
   service,
+  emptyWidgetSelector: '[data-dil-response]',
+  promptAttachment: {
+    fileInput: 'input[type="file"]:not([accept]), input[type="file"][accept=""]',
+    send: 'button[data-testid="send-button"]:enabled, button[aria-label="Send"]:enabled, button[aria-label="Send prompt"]:enabled'
+  },
   selectors: {
+    user: '[data-message-author-role="user"]',
     assistant: [
+      '[data-chatgpt-assistant-response] [data-response-body]',
+      '[data-chatgpt-assistant-response] .markdown',
+      '[data-chatgpt-assistant-response]',
+      '[data-message-author-role="assistant"] .markdown',
       '[data-message-author-role="assistant"]',
       'article:has([data-message-author-role="assistant"])',
-      'main article'
+      '[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])'
     ],
     prompt: [
+      '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]',
       'textarea[data-testid="prompt-textarea"]',
       'div[contenteditable="true"][data-testid="prompt-textarea"]',
       'textarea[placeholder*="Message"]',

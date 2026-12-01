@@ -7,13 +7,14 @@ export default [
   {
     ignores: [
       "**/node_modules/**",
-      ".git/**"
+      ".git/**",
+      "OpenBrowser/**"
     ]
   },
   js.configs.recommended,
 
   {
-    files: ["scripts/**/*.{js,mjs,cjs}", "eslint.config.js"],
+    files: ["scripts/**/*.{js,mjs,cjs}", "test/**/*.{js,mjs,cjs}", "eslint.config.js"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",
